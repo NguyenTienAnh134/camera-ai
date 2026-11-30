@@ -45,6 +45,33 @@ hơn, không mất tính năng nào.
 | **Lịch sử dưới video** | Bảng 3 cột (Giờ · Loại · Kết quả) ngay dưới video; **bấm đúp 1 dòng để mở ảnh/clip** của cảnh báo đó |
 | **Nhật ký ở cửa sổ riêng** | Nút “Xem nhật ký” mở cửa sổ riêng; log vẫn ghi đầy đủ kể cả khi chưa mở cửa sổ |
 
+## Tính năng mới v6 — đo trước, tối ưu sau (xem NEXT_LOOP.md, TEST_REPORT_v6.md)
+
+Vòng này không thêm tính năng giám sát mới — mà thêm **công cụ đo**,
+vì tới nay app chưa từng được đo trên dataset chuẩn hay trên chính
+laptop i5-6440HQ.
+
+| Công cụ | Chạy thế nào | Dùng để làm gì |
+|---|---|---|
+| **Benchmark hiệu năng** `bench.py` | `python bench.py --frames 30 --image anh_co_nguoi.jpg` | Đo riêng từng khâu (resize, YOLO, Pose, DetectorState) trên ma trận imgsz 640/416/320 × frame_skip 1/3/5. Tiêu chí đạt: FPS hiển thị ≥ 15, FPS detect ≥ 5, CPU < 70%. Thiếu thư viện thì báo "bỏ qua", không crash |
+| **Kiểm chứng dataset** `validate_dataset.py` | `python validate_dataset.py --synthetic 5` (không cần dataset) hoặc `python validate_dataset.py GMDCSA-24 --fps 30` | Chạy đúng pipeline app trên từng clip, quyết định **theo clip** (báo té 1 lần trong clip là tính báo), báo Sensitivity / Specificity / Precision / tỉ lệ báo nhầm. Mục tiêu: Sensitivity ≥ 90%, báo nhầm ≤ 10% |
+| **Wizard hiệu chỉnh camera** | Mở app lần đầu tự hiện (bỏ qua được); mở lại bằng nút "🎯 Hiệu chỉnh camera" | 1 phút, 3 bước: đứng thẳng 10 giây → nằm lên giường 5 giây → app gợi ý vùng an toàn + vùng giường rồi lưu vào `config.json`. Mỗi nhà đặt camera khác nhau nên đo 1 lần này giảm báo nhầm nhiều nhất mà không cần đổi model |
+| **Xuất ONNX** `export_onnx.py` | `python export_onnx.py` | Xuất `yolov8n.pt` → `yolov8n.onnx` để đo thử. **App vẫn dùng PyTorch như cũ** — chỉ chuyển sang ONNX sau khi đo thắng trên máy thật. Xuất ONNX **không** đổi giấy phép: file ONNX vẫn AGPL-3.0 (xem NEXT_LOOP.md §2.3) |
+
+Cài đặt mới v6 (trong Cài đặt): **YOLO imgsz (320/416/640)** — 320
+nhanh hơn 640 khoảng 4 lần trên CPU yếu, nên thử 320/416 nếu máy
+chạy giật; **Ngưỡng tin cậy YOLO** (mặc định 0.25).
+
+Tải dataset để kiểm chứng (không tải tự động trong script):
+- **GMDCSA-24 v2.1** (~2 GB, 160 clip, CC BY 4.0 — ưu tiên 1):
+  https://doi.org/10.5281/zenodo.13354453
+- **URFD** (~5 GB, 70 clip — ưu tiên 2):
+  http://fenix.ur.edu.pl/~mkepski/ds/uf.html (nếu lỗi, thử
+  `fenix.univ.rzeszow.pl` hoặc https://paperswithcode.com/dataset/urfd-dataset)
+- Chỉ dùng ảnh RGB camera 0 của URFD (app chỉ có 1 webcam RGB).
+  Khóa ngưỡng trước khi đo, không chỉnh ngưỡng để số đẹp trên cùng
+  tập — xem NEXT_LOOP.md §1.3.
+
 ## Tính năng mới v4 (xem RESEARCH.md §8–§10)
 
 | Tính năng | Cách hoạt động |

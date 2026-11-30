@@ -61,6 +61,12 @@ try:
 except Exception:
     audio_alert = None
 
+# v6: logic hieu chinh camera (thuan tuy, khong can Tkinter).
+try:
+    import calibration as calibration_mod
+except Exception:
+    calibration_mod = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
@@ -117,6 +123,17 @@ DEFAULT_CONFIG = {
     # ma khong phai doi 5 phut. Tat khi dung that.
     "test_mode": False,
     "missing_zone_time": 10.0,
+    # --- v6: hieu nang (NEXT_LOOP.md §3) + hieu chinh camera (§4.1) ---
+    # imgsz: kich thuoc anh dua vao YOLO (320 nhanh ~4x so voi 640,
+    # 416 o giua). conf: nguong tin cay YOLO (0.05-0.9).
+    "imgsz": 640,
+    "conf": 0.25,
+    # calibration: ban hieu chinh do wizard luu (xem calibration.py).
+    # calibration_done=False + calibration_skipped=False = lan dau
+    # chay app se tu mo wizard (bo qua duoc).
+    "calibration": {},
+    "calibration_done": False,
+    "calibration_skipped": False,
 }
 
 THEMES = {
@@ -193,6 +210,21 @@ def load_config():
         cfg["missing_zone_time"] = float(cfg.get("missing_zone_time", 10.0))
     except Exception:
         cfg["missing_zone_time"] = 10.0
+    # v6: imgsz/conf + hieu chinh (chi giu gia tri hop le).
+    try:
+        imgsz = int(cfg.get("imgsz", 640))
+        cfg["imgsz"] = imgsz if imgsz in (320, 416, 640) else 640
+    except Exception:
+        cfg["imgsz"] = 640
+    try:
+        conf = float(cfg.get("conf", 0.25))
+        cfg["conf"] = max(0.05, min(0.9, conf))
+    except Exception:
+        cfg["conf"] = 0.25
+    if not isinstance(cfg.get("calibration"), dict):
+        cfg["calibration"] = {}
+    cfg["calibration_done"] = bool(cfg.get("calibration_done", False))
+    cfg["calibration_skipped"] = bool(cfg.get("calibration_skipped", False))
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
     return cfg
@@ -273,6 +305,8 @@ class CameraApp:
         self._log_window = None
         self.alarm_var = tk.BooleanVar(value=bool(self.config.get("alarm_sound", True)))
         self.record_var = tk.BooleanVar(value=bool(self.config.get("record_video", True)))
+        # v6: wizard hieu chinh camera (None khi khong mo).
+        self._wiz = None
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -280,6 +314,9 @@ class CameraApp:
         self._update_license_label()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
+        # v6: lan dau chay (chua hieu chinh, chua bo qua) thi tu mo
+        # wizard sau 0,6 giay — bo qua duoc, khong chan app.
+        self.root.after(600, self._maybe_show_wizard)
 
     # ---------- Giao dien v5 (CustomTkinter + fallback ttk) ----------
     def _style(self):
@@ -488,6 +525,10 @@ class CameraApp:
         self.btn_stop.configure(state="disabled")
         ui_kit.make_button(ctrl, text="Test cảnh báo", kind="secondary",
                            command=self.test_alert).pack(fill="x", padx=12, pady=2)
+        # v6: mo lai wizard hieu chinh camera bat ky luc nao (khi dang dung).
+        ui_kit.make_button(ctrl, text="🎯  Hiệu chỉnh camera", kind="secondary",
+                           command=self.open_calibration_wizard).pack(
+            fill="x", padx=12, pady=2)
         self._alarm_switch = ui_kit.make_switch(
             ctrl, "Âm báo khi có cảnh báo", self.alarm_var)
         self._alarm_switch.pack(anchor="w", padx=12, pady=2)
@@ -548,6 +589,8 @@ class CameraApp:
         self.entry_out = self._entry_row(settings_body, "Ra khỏi vùng sau:", str(self.config["out_time"]))
         self.entry_inactive = self._entry_row(settings_body, "Không cử động sau:", str(self.config["inactivity_time"]))
         self.entry_skip = self._entry_row(settings_body, "YOLO mỗi N frame:", str(self.config["frame_skip"]))
+        self.entry_imgsz = self._entry_row(settings_body, "YOLO imgsz (320/416/640):", str(self.config["imgsz"]))
+        self.entry_conf = self._entry_row(settings_body, "Ngưỡng tin cậy YOLO:", str(self.config["conf"]))
         self.test_var = tk.BooleanVar(value=bool(self.config.get("test_mode", False)))
         ui_kit.make_switch(
             settings_body, "Chế độ test (không cử động 30s, ra khỏi vùng 5s)",
@@ -966,6 +1009,10 @@ class CameraApp:
             self.config["inactivity_time"] = float(self.entry_inactive.get())
             skip = int(self.entry_skip.get())
             self.config["frame_skip"] = max(1, min(10, skip))
+            imgsz = int(self.entry_imgsz.get())
+            self.config["imgsz"] = imgsz if imgsz in (320, 416, 640) else 640
+            conf = float(self.entry_conf.get())
+            self.config["conf"] = max(0.05, min(0.9, conf))
             self.config["alarm_sound"] = bool(self.alarm_var.get())
             self.config["record_video"] = bool(self.record_var.get())
             self.config["telegram_token"] = self.entry_token.get().strip()
@@ -1022,6 +1069,369 @@ class CameraApp:
         else:
             messagebox.showerror("Loi", "Chua gui duoc. Kiem tra Token / Chat ID va mang.")
             self.log("Test Telegram that bai (thieu token/chat_id hoac loi mang)")
+
+    # ---------- v6: wizard hieu chinh camera (1 phut, bo qua duoc) ----------
+    # Luong: buoc 1 dung thang 10 giay (do tam + chieu cao hop) ->
+    # buoc 2 nam tren giuong/ghe 5 giay (goi y vung giuong) -> buoc 3
+    # hien vung an toan goi y, bam Luu de ap dung vao config.json.
+    # Logic tinh toan o calibration.py (test duoc headless); o day chi
+    # la UI + doc camera + chay YOLO o thread rieng. Wizard dung
+    # camera rieng nen chi mo khi app DANG DUNG (khong giam sat).
+    def _maybe_show_wizard(self):
+        """Lan dau chay: tu mo wizard 1 lan. Da hieu chinh hoac da bo
+        qua thi khong mo lai (mo lai bang nut 'Hieu chinh camera')."""
+        if self.config.get("calibration_done"):
+            return
+        if self.config.get("calibration_skipped"):
+            return
+        if self.running or self._wiz is not None:
+            return
+        self.open_calibration_wizard()
+
+    def open_calibration_wizard(self):
+        if self._wiz is not None:
+            try:
+                self._wiz["win"].lift()
+            except Exception:
+                pass
+            return
+        if self.running:
+            messagebox.showinfo(
+                "Hiệu chỉnh camera",
+                "Hãy bấm Dừng trước, rồi mở hiệu chỉnh lại.")
+            return
+        if cv2 is None:
+            messagebox.showerror(
+                "Lỗi", "Thiếu OpenCV — chạy: pip install -r requirements.txt")
+            return
+        if calibration_mod is None:
+            messagebox.showerror(
+                "Lỗi", "Thiếu module calibration.py trong thư mục app.")
+            return
+        self._start_wizard()
+
+    def _start_wizard(self):
+        win = ui_kit.make_toplevel(self.root)
+        win.title("Hiệu chỉnh camera — 1 phút")
+        win.geometry("720x640")
+        wiz = {"win": win, "step": 1, "stop": False,
+               "queue": queue.Queue(maxsize=2),
+               "standing": [], "lying": [], "sampling": None,
+               "sampling_end": 0.0, "photo": None, "last_box": None,
+               "model": None, "measured": {1: None, 2: None}}
+        self._wiz = wiz
+        win.protocol("WM_DELETE_WINDOW", self._wiz_skip)
+
+        ui_kit.make_label(win, text="Hiệu chỉnh camera", kind="title").pack(
+            anchor="w", padx=16, pady=(12, 0))
+        ui_kit.make_label(
+            win,
+            text="Mỗi nhà đặt camera khác nhau nên app cần đo 1 lần: "
+                 "đứng thẳng, nằm lên giường, rồi app tự gợi ý vùng an toàn. "
+                 "Bỏ qua được — app vẫn chạy bằng vùng mặc định.",
+            kind="muted").pack(anchor="w", padx=16, pady=2)
+        wiz["preview"] = tk.Canvas(win, width=640, height=360, bg="black",
+                                   highlightthickness=0)
+        wiz["preview"].pack(padx=16, pady=8)
+        wiz["preview"].create_text(
+            320, 180, text="Đang mở camera...", fill="white",
+            font=("Segoe UI", 12))
+        wiz["instr"] = tk.StringVar(value="")
+        ui_kit.make_label(win, textvariable=wiz["instr"], kind="body").pack(
+            anchor="w", padx=16, pady=2)
+        wiz["count"] = tk.StringVar(value="")
+        ui_kit.make_label(win, textvariable=wiz["count"], kind="section").pack(
+            anchor="w", padx=16, pady=2)
+        wiz["result"] = tk.StringVar(value="")
+        ui_kit.make_label(win, textvariable=wiz["result"], kind="muted").pack(
+            anchor="w", padx=16, pady=2)
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=16, pady=10)
+        wiz["btn_measure"] = ui_kit.make_button(
+            row, text="▶  Bắt đầu đo (10 giây)", kind="confirm",
+            command=self._wiz_start_sampling)
+        wiz["btn_measure"].pack(side="left", fill="x", expand=True, padx=(0, 4))
+        wiz["btn_next"] = ui_kit.make_button(
+            row, text="Tiếp theo →", kind="secondary",
+            command=self._wiz_next_step)
+        wiz["btn_next"].pack(side="left", fill="x", expand=True, padx=4)
+        wiz["btn_next"].configure(state="disabled")
+        wiz["btn_skip"] = ui_kit.make_button(
+            row, text="Bỏ qua", kind="secondary", command=self._wiz_skip)
+        wiz["btn_skip"].pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        self._wiz_show_step()
+        threading.Thread(target=self._wiz_capture, daemon=True).start()
+        win.after(50, self._wiz_poll)
+
+    def _wiz_show_step(self):
+        wiz = self._wiz
+        if wiz is None:
+            return
+        step = wiz["step"]
+        if step == 1:
+            wiz["instr"].set(
+                "Bước 1/3 — Đứng thẳng: đứng trước camera, thấy toàn thân, "
+                "rồi bấm 'Bắt đầu đo (10 giây)'. Đứng yên trong lúc đo.")
+            wiz["btn_measure"].configure(text="▶  Bắt đầu đo (10 giây)")
+            wiz["btn_next"].configure(text="Tiếp theo →", state="disabled")
+            wiz["count"].set("")
+            wiz["result"].set("")
+        elif step == 2:
+            wiz["instr"].set(
+                "Bước 2/3 — Nằm lên giường/ghế: nằm như khi ngủ trưa, "
+                "rồi bấm 'Bắt đầu đo (5 giây)'. App dùng hộp này để gợi ý "
+                "vùng giường (nằm trong vùng giường thì không báo té ngã).")
+            wiz["btn_measure"].configure(text="▶  Bắt đầu đo (5 giây)")
+            wiz["btn_next"].configure(text="Tiếp theo →", state="disabled")
+            wiz["count"].set("")
+            wiz["result"].set("")
+        else:
+            cal = calibration_mod.build_calibration(
+                wiz["standing"], wiz["lying"])
+            if cal is None:
+                wiz["instr"].set(
+                    "Bước 3/3 — Không đo được người ở bước nào cả. "
+                    "Bấm 'Bỏ qua' để dùng vùng mặc định, hoặc quay lại đo.")
+                wiz["result"].set("")
+                wiz["btn_measure"].configure(state="disabled")
+                wiz["btn_next"].configure(text="← Đo lại từ đầu",
+                                         state="normal")
+                return
+            wiz["calibration"] = cal
+            wiz["instr"].set(
+                "Bước 3/3 — Vùng gợi ý (xem bên dưới). Bấm 'Giữ vùng này "
+                "và lưu' để áp dụng, hoặc 'Bỏ qua' để giữ vùng cũ.")
+            wiz["result"].set(calibration_mod.calibration_summary(cal)
+                               + (f"  •  Vùng an toàn gợi ý: {cal.get('suggested_safe_zone')}"
+                                  if cal.get("suggested_safe_zone") else ""))
+            wiz["btn_measure"].configure(state="disabled")
+            wiz["btn_next"].configure(text="✓  Giữ vùng này và lưu",
+                                     state="normal")
+
+    def _wiz_capture(self):
+        """Thread rieng cua wizard: doc camera + YOLO, day (frame, box)
+        vao queue cho main thread ve. Loi thi gui None (UI bao loi)."""
+        wiz = self._wiz
+        if wiz is None:
+            return
+        cap = None
+        model = None
+        try:
+            if YOLO is not None:
+                try:
+                    model = YOLO("yolov8n.pt")
+                    wiz["model"] = model
+                except Exception as e:
+                    log.warning("Wizard khong nap duoc YOLO: %s", e)
+            cap = cv2.VideoCapture(0)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            if not cap.isOpened():
+                wiz["queue"].put(("error", None))
+                return
+            idx = 0
+            while not wiz["stop"]:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.05)
+                    continue
+                frame = cv2.resize(frame, (640, 480))
+                box = None
+                if model is not None and idx % 3 == 0:
+                    try:
+                        results = model(
+                            frame, imgsz=int(self.config.get("imgsz", 640)),
+                            conf=float(self.config.get("conf", 0.25)),
+                            verbose=False)
+                        box = self._largest_person_box(results)
+                    except Exception:
+                        box = None
+                idx += 1
+                try:
+                    wiz["queue"].put_nowait((frame, box))
+                except queue.Full:
+                    try:
+                        wiz["queue"].get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        wiz["queue"].put_nowait((frame, box))
+                    except queue.Full:
+                        pass
+        except Exception as e:
+            log.warning("Loi capture wizard: %s", e)
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    def _wiz_poll(self):
+        wiz = self._wiz
+        if wiz is None:
+            return
+        item = None
+        try:
+            while True:
+                item = wiz["queue"].get_nowait()
+        except queue.Empty:
+            pass
+        if isinstance(item, tuple) and item[0] == "error":
+            wiz["result"].set(
+                "Không mở được camera — kiểm tra webcam / camera USB "
+                "rồi đóng wizard mở lại.")
+            wiz["btn_measure"].configure(state="disabled")
+        elif item is not None:
+            frame, box = item
+            wiz["last_box"] = box
+            if wiz["sampling"] == 1 and box is not None:
+                wiz["standing"].append(box)
+            elif wiz["sampling"] == 2 and box is not None:
+                wiz["lying"].append(box)
+            self._wiz_draw(frame, box)
+        try:
+            wiz["win"].after(50, self._wiz_poll)
+        except Exception:
+            pass
+
+    def _wiz_draw(self, frame, box):
+        wiz = self._wiz
+        if wiz is None or Image is None or ImageTk is None:
+            return
+        try:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img = Image.fromarray(rgb).resize((640, 360), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(image=img)
+            wiz["photo"] = photo
+            canvas = wiz["preview"]
+            canvas.delete("all")
+            canvas.create_image(0, 0, anchor="nw", image=photo)
+            if box is not None:
+                x1, y1, x2, y2 = box
+                sx, sy = 640 / 640.0, 360 / 480.0
+                canvas.create_rectangle(x1 * sx, y1 * sy, x2 * sx, y2 * sy,
+                                        outline="#22C55E", width=2)
+        except Exception as e:
+            log.warning("Loi ve preview wizard: %s", e)
+
+    def _wiz_start_sampling(self):
+        wiz = self._wiz
+        if wiz is None or wiz["sampling"] is not None:
+            return
+        step = wiz["step"]
+        seconds = 10 if step == 1 else 5
+        wiz["sampling"] = step
+        wiz["sampling_end"] = time.time() + seconds
+        if step == 1:
+            wiz["standing"] = []
+        else:
+            wiz["lying"] = []
+        wiz["btn_measure"].configure(state="disabled")
+        wiz["btn_next"].configure(state="disabled")
+        wiz["win"].after(200, self._wiz_sample_tick)
+
+    def _wiz_sample_tick(self):
+        wiz = self._wiz
+        if wiz is None or wiz["sampling"] is None:
+            return
+        remain = wiz["sampling_end"] - time.time()
+        if remain > 0:
+            wiz["count"].set(f"Đang đo... còn {remain:.0f} giây — đứng/nằm yên!")
+            wiz["win"].after(200, self._wiz_sample_tick)
+            return
+        step = wiz["sampling"]
+        wiz["sampling"] = None
+        wiz["count"].set("")
+        boxes = wiz["standing"] if step == 1 else wiz["lying"]
+        med = calibration_mod.median_box(boxes)
+        if med is None:
+            wiz["result"].set(
+                "Không thấy người trong lúc đo (cần ít nhất 3 lần nhận diện). "
+                "Kiểm tra camera / ánh sáng rồi bấm đo lại.")
+            wiz["btn_measure"].configure(state="normal")
+            return
+        wiz["measured"][step] = med
+        if step == 1:
+            base = calibration_mod.standing_baseline(boxes)
+            wiz["result"].set(
+                f"Đo được: tâm người ({base['centre'][0]:.0f}, "
+                f"{base['centre'][1]:.0f}), cao ~{base['height']:.0f}px. "
+                "Bấm 'Tiếp theo' để đo bước nằm.")
+        else:
+            wiz["result"].set(
+                f"Đo được hộp nằm {tuple(int(v) for v in med)}. "
+                "Bấm 'Tiếp theo' để xem vùng gợi ý.")
+        wiz["btn_measure"].configure(state="normal")
+        wiz["btn_next"].configure(state="normal")
+
+    def _wiz_next_step(self):
+        wiz = self._wiz
+        if wiz is None:
+            return
+        if wiz["step"] == 3 and wiz.get("calibration") is not None:
+            # Luu: ap dung vao config + cap nhat vung dang hien.
+            try:
+                self.config = calibration_mod.apply_calibration(
+                    wiz["calibration"], self.config)
+                save_config(self.config)
+                self._zone = tuple(self.config["safe_zone"])
+                self._polygon_points = [tuple(p) for p in
+                                        self.config.get("safe_zone_polygon", [])]
+                self._bed_zone = self.config.get("bed_zone", [])
+                self.zone_text.set(self._zone_label())
+                self.log("Đã lưu hiệu chỉnh camera: "
+                         + calibration_mod.calibration_summary(
+                             wiz["calibration"]))
+                messagebox.showinfo(
+                    "Xong",
+                    "Đã lưu hiệu chỉnh camera!\nVùng an toàn và vùng giường "
+                    "đã được gợi ý từ vị trí thật của bạn.")
+            except Exception as e:
+                log.warning("Loi luu hieu chinh: %s", e)
+                messagebox.showerror("Lỗi", f"Không lưu được hiệu chỉnh: {e}")
+                return
+            self._wiz_close()
+            return
+        if wiz["step"] == 3:
+            # Buoc 3 nhung khong do duoc gi: quay lai buoc 1.
+            wiz["step"] = 1
+            wiz["standing"] = []
+            wiz["lying"] = []
+            wiz["measured"] = {1: None, 2: None}
+            wiz.pop("calibration", None)
+            wiz["btn_measure"].configure(state="normal")
+            self._wiz_show_step()
+            return
+        wiz["step"] += 1
+        self._wiz_show_step()
+
+    def _wiz_skip(self):
+        """Bo qua wizard: danh dau da bo qua de lan sau khong tu mo
+        lai, nhung van mo lai duoc bang nut 'Hieu chinh camera'."""
+        wiz = self._wiz
+        if wiz is None:
+            return
+        try:
+            self.config["calibration_skipped"] = True
+            save_config(self.config)
+        except Exception:
+            pass
+        self.log("Đã bỏ qua hiệu chỉnh camera (dùng vùng mặc định)")
+        self._wiz_close()
+
+    def _wiz_close(self):
+        wiz = self._wiz
+        self._wiz = None
+        if wiz is None:
+            return
+        wiz["stop"] = True
+        try:
+            wiz["win"].destroy()
+        except Exception:
+            pass
 
     # ---------- Bat / dung ----------
     def start(self):
@@ -1328,7 +1738,11 @@ class CameraApp:
             box = last_box
             if should_run_detection(frame_index, frame_skip):
                 try:
-                    results = self.model(frame, verbose=False)
+                    results = self.model(
+                        frame,
+                        imgsz=int(self.config.get("imgsz", 640)),
+                        conf=float(self.config.get("conf", 0.25)),
+                        verbose=False)
                     box = self._largest_person_box(results)
                     last_box = box
                     last_detect_frame = frame_index

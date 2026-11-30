@@ -22,3 +22,7 @@ customtkinter==5.2.2  # giao dien v5; thieu thi app van chay bang ttk (fallback)
 # PyInstaller chi can khi dong goi .exe (xem BUILD_WINDOWS.md), khong can
 # de chay app.py / main.py.
 # pyinstaller>=6.0
+# --- v6, tuy chon: ONNX Runtime (chi de do + chay file .onnx sau khi
+# export_onnx.py xuat xong; app mac dinh VAN dung PyTorch, xem
+# NEXT_LOOP.md §2.5 — ONNX la GO nhung phai do tren may that truoc) ---
+# onnxruntime>=1.17

@@ -41,6 +41,8 @@ def _load_config():
     cfg = {"fall_time": 3.0, "out_time": 5.0, "inactivity_time": 30.0,
            "frame_skip": 3, "safe_zone": [0.15, 0.20, 0.85, 0.95],
            "alarm_sound": True, "record_video": True,
+           # v6: imgsz/conf (NEXT_LOOP.md §3) — mac dinh nhu app.py.
+           "imgsz": 640, "conf": 0.25,
            # v4
            "long_lying_time": 90.0, "escalation_minutes": 5.0,
            "second_chat_id": "", "audio_enabled": False,
@@ -201,7 +203,10 @@ def main():
         if should_run_detection(frame_index, frame_skip):
             box = None
             best_area = 0
-            results = model(frame, verbose=False)
+            results = model(frame,
+                            imgsz=int(cfg.get("imgsz", 640)),
+                            conf=float(cfg.get("conf", 0.25)),
+                            verbose=False)
             for r in results:
                 for b in r.boxes:
                     if int(b.cls[0]) == 0:  # person
