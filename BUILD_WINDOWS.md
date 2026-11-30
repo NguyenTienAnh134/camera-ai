@@ -10,6 +10,20 @@ pip install pyinstaller
 pyinstaller --onefile --windowed --name "CameraAI" app.py
 ```
 
+**v5 — build kèm CustomTkinter (giao diện mới):**
+
+```cmd
+pyinstaller --onefile --windowed --name "CameraAI" --collect-all customtkinter app.py
+```
+
+CustomTkinter cần file theme JSON + asset đi kèm trong `.exe`. Nếu thiếu
+`--collect-all customtkinter`, app chạy từ source vẫn đẹp nhưng `.exe`
+sẽ lỗi hoặc tự về giao diện ttk cũ. Kiểm tra `.exe` trên **máy không có
+Python và không có CustomTkinter**: giao diện CustomTkinter phải hiện
+đúng (không về ttk, không lỗi thiếu file). Nếu máy đó không cài được
+CustomTkinter thì app vẫn chạy bằng fallback ttk — tính năng không đổi,
+chỉ kém đẹp hơn. Xem `TEST_REPORT_v5.md` mục “cần test trên Windows”.
+
 Giải thích các cờ:
 - `--onefile`: gom thành 1 file `.exe` duy nhất, dễ gửi cho khách.
 - `--windowed`: không hiện cửa sổ đen (console) khi chạy app.

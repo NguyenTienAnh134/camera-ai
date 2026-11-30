@@ -1,4 +1,4 @@
-# app.py — Camera AI v4 (Windows, Tkinter)
+# app.py — Camera AI v5 (Windows, Tkinter + CustomTkinter, fallback ttk)
 # Giam sat tre em va nguoi gia: te nga + ra khoi vung an toan + khong cu dong.
 #
 # v4 cai tien so voi v3 (xem RESEARCH.md muc 8-10, TEST_REPORT_v4.md):
@@ -61,6 +61,10 @@ try:
 except Exception:
     audio_alert = None
 
+# v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
+# app.py khong import customtkinter truc tiep.
+import ui_kit
+
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
     AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
@@ -120,11 +124,16 @@ THEMES = {
         "bg": "#F5F7FA", "card": "#FFFFFF", "text": "#111827",
         "muted": "#6B7280", "input_bg": "#FFFFFF", "list_bg": "#F9FAFB",
         "pill_bg": "#E5E7EB", "ok_bg": "#DCFCE7", "alert_bg": "#FEE2E2",
+        # v5: amber (sap bao), info, ban dem (indigo).
+        "amber_bg": "#FEF3C7", "amber_text": "#92400E",
+        "info_bg": "#DBEAFE", "night_bg": "#4F46E5",
     },
     "dark": {
         "bg": "#111827", "card": "#1F2937", "text": "#F9FAFB",
         "muted": "#9CA3AF", "input_bg": "#374151", "list_bg": "#111827",
         "pill_bg": "#374151", "ok_bg": "#14532D", "alert_bg": "#7F1D1D",
+        "amber_bg": "#78350F", "amber_text": "#F59E0B",
+        "info_bg": "#1E3A8A", "night_bg": "#818CF8",
     },
 }
 GREEN = "#16A34A"
@@ -198,8 +207,8 @@ class CameraApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Camera AI  -  Giam sat tre em va nguoi gia")
-        self.root.geometry("1240x780")
-        self.root.minsize(1000, 650)
+        self.root.geometry("1280x800")
+        self.root.minsize(1100, 700)
         self.config = load_config()
         try:
             save_config(self.config)  # luu first_run_date lan dau chay
@@ -250,6 +259,18 @@ class CameraApp:
         self._eff_inactivity = 300.0
         self._eff_out = 5.0
         self.license_text = tk.StringVar(value="")
+        # --- v5 ---
+        self.telegram_text = tk.StringVar(value="Telegram: ○ Chưa cấu hình")
+        self.night_badge_text = tk.StringVar(value="")
+        self._sections = {}       # the thu gon: title -> (body, nut, mo?)
+        self._chips = {}          # chip dem nguoc: key -> (frame, label, bar, nhan)
+        self._draw_segmented = None
+        self._hint_visible = True
+        # Nhat ky o cua so rieng: log_box=None cho toi khi mo cua so,
+        # log van ghi vao bo dem _log_lines.
+        self.log_box = None
+        self._log_lines = []
+        self._log_window = None
         self.alarm_var = tk.BooleanVar(value=bool(self.config.get("alarm_sound", True)))
         self.record_var = tk.BooleanVar(value=bool(self.config.get("record_video", True)))
         os.makedirs("alerts", exist_ok=True)
@@ -260,39 +281,50 @@ class CameraApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
 
-    # ---------- Giao dien ----------
+    # ---------- Giao dien v5 (CustomTkinter + fallback ttk) ----------
     def _style(self):
         self.style = ttk.Style()
-        try:
-            self.style.theme_use("clam")
-        except Exception:
-            pass
+        # Chi dung theme clam khi khong co CustomTkinter; khi co CTk thi
+        # CTk tu quan ly theme, ttk chi con dung cho vai khung phu.
+        if not ui_kit.HAS_CTK:
+            try:
+                self.style.theme_use("clam")
+            except Exception:
+                pass
 
     def _apply_theme(self):
+        # v5: doi ca appearance mode cua CustomTkinter (neu co).
+        ui_kit.apply_theme(self.theme_name)
         t = self.theme
         self.root.configure(bg=t["bg"])
         s = self.style
         s.configure("TFrame", background=t["bg"])
         s.configure("Card.TFrame", background=t["card"])
         s.configure("TLabel", background=t["bg"], foreground=t["text"],
-                    font=("Segoe UI", 10))
+                    font=("Segoe UI", 11))
         s.configure("Card.TLabel", background=t["card"], foreground=t["text"],
-                    font=("Segoe UI", 10))
+                    font=("Segoe UI", 11))
         s.configure("Muted.TLabel", background=t["card"], foreground=t["muted"],
-                    font=("Segoe UI", 9))
+                    font=("Segoe UI", 10))
         s.configure("Title.TLabel", background=t["bg"], foreground=t["text"],
-                    font=("Segoe UI", 16, "bold"))
+                    font=("Segoe UI", 18, "bold"))
         s.configure("Sub.TLabel", background=t["bg"], foreground=t["muted"],
                     font=("Segoe UI", 10))
         s.configure("Section.TLabel", background=t["card"], foreground=t["text"],
-                    font=("Segoe UI", 11, "bold"))
+                    font=("Segoe UI", 12, "bold"))
         s.configure("TEntry", padding=6)
-        s.configure("TButton", padding=8, font=("Segoe UI", 10))
+        s.configure("TButton", padding=8, font=("Segoe UI", 11))
         s.configure("TCheckbutton", background=t["card"], foreground=t["text"],
-                    font=("Segoe UI", 10))
+                    font=("Segoe UI", 11))
+        try:
+            s.configure("Selected.TButton", background=ui_kit.BLUE,
+                        foreground="white")
+        except Exception:
+            pass
         self.canvas.configure(bg="black")
-        self.log_box.configure(bg=t["list_bg"], fg=t["text"],
-                               insertbackground=t["text"])
+        # v5: log_box chi ton tai khi mo cua so Nhat ky (xem _open_log_window).
+        if getattr(self, "log_box", None) is not None:
+            ui_kit.style_textbox(self.log_box, t["list_bg"], t["text"])
         self.history_list.configure(bg=t["list_bg"], fg=t["text"])
         self.status_pill.configure(bg=t["pill_bg"], fg=t["text"])
         self.license_pill.configure(bg=t["pill_bg"], fg=t["text"])
@@ -308,51 +340,68 @@ class CameraApp:
             pass
         self._apply_theme()
         self.theme_btn.configure(
-            text="Giao diện: Tối" if self.theme_name == "dark" else "Giao diện: Sáng")
+            text="🌙 Giao diện: Tối" if self.theme_name == "dark" else "☀️ Giao diện: Sáng")
 
     def _card(self, parent):
-        return ttk.Frame(parent, style="Card.TFrame", padding=12)
+        # v5: the bo tron 12 px (CTk) hoac the ttk cu (fallback).
+        # Khong padding san: con truc tiep trong the tu pack padx=12.
+        return ui_kit.make_card(parent)
 
     def _entry_row(self, parent, label, value, show=None):
+        # v5: nhan 11 pt, o nhap cao 36 px. Token van show="*".
         row = ttk.Frame(parent, style="Card.TFrame")
-        row.pack(fill="x", pady=3)
-        ttk.Label(row, text=label, style="Card.TLabel", width=18).pack(side="left")
-        e = ttk.Entry(row, width=24, show=show)
+        row.pack(fill="x", padx=12, pady=3)
+        ui_kit.make_label(row, text=label, kind="body", width=18).pack(side="left")
+        e = ui_kit.make_entry(row, show=show)
         e.insert(0, value)
-        e.pack(side="left", fill="x", expand=True)
+        e.pack(side="left", fill="x", expand=True, padx=(8, 0))
         return e
 
     def build_ui(self):
+        """Bo cuc v5 (xem UI_PLAN_v5.md muc 4.1):
+        Header 56 px -> video trai (co gian) + cot phai 360 px cuon duoc
+        -> lich su duoi video -> nut Xem nhat ky (nhat ky o cua so rieng).
+        Giu nguyen moi widget self.* , StringVar va callback cu.
+        """
         main = ttk.Frame(self.root, padding=14)
         main.pack(fill="both", expand=True)
 
+        # ----- Header: ten app + pill ban dem + pill dung thu + nut theme -----
         header = ttk.Frame(main)
         header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text="Camera AI", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, text="  Giam sat tre em va nguoi gia  •  Video chi xu ly tren may",
-                  style="Sub.TLabel").pack(side="left", pady=6)
+        ui_kit.make_label(header, text="Camera AI", kind="title").pack(side="left")
+        ui_kit.make_label(
+            header, text="  Giám sát trẻ em và người già  •  Video chỉ xử lý trên máy",
+            kind="sub").pack(side="left", pady=6)
         self.license_pill = tk.Label(header, textvariable=self.license_text,
                                      font=("Segoe UI", 10, "bold"), padx=10, pady=5)
         self.license_pill.pack(side="right", padx=(8, 0))
-        self.theme_btn = ttk.Button(
-            header, text="Giao diện: Tối" if self.theme_name == "dark" else "Giao diện: Sáng",
-            command=self._toggle_theme)
+        self.theme_btn = ui_kit.make_button(
+            header, text="🌙 Giao diện: Tối" if self.theme_name == "dark" else "☀️ Giao diện: Sáng",
+            kind="secondary", command=self._toggle_theme, height=36)
         self.theme_btn.pack(side="right")
+        # Badge ban dem (chi hien 22h-05h, cap nhat o _update_chips).
+        self.night_badge = tk.Label(header, textvariable=self.night_badge_text,
+                                    font=("Segoe UI", 11, "bold"), padx=10, pady=5,
+                                    bg=ui_kit.INDIGO, fg="white")
+        self.night_badge.pack(side="right", padx=(8, 0))
 
         body = ttk.Frame(main)
         body.pack(fill="both", expand=True)
 
+        # ----- Cot trai: video + pill trang thai + 3 chip dem nguoc + lich su -----
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True, padx=(0, 12))
 
         video_card = self._card(left)
         video_card.pack(fill="both", expand=True)
-        # Canvas 640x480 co dinh luc dau, sau do tu co gian theo cua so.
+        # GIU NGUYEN tk.Canvas (CustomTkinter khong co CTkCanvas); dat
+        # Canvas lam con cua the CTk duoc, vi CTkFrame la Frame Tk.
         self.canvas = tk.Canvas(video_card, width=640, height=480, bg="black",
                                 highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
+        self.canvas.pack(fill="both", expand=True, padx=12, pady=12)
         self.canvas.create_text(320, 240,
-                                text="Camera chua chay\nBam Bat dau giam sat de mo camera",
+                                text="Camera chưa chạy\nBấm Bắt đầu giám sát để mở camera",
                                 fill="white", font=("Segoe UI", 13), justify="center")
         self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<ButtonPress-1>", self._zone_press)
@@ -361,159 +410,363 @@ class CameraApp:
 
         status_row = ttk.Frame(left)
         status_row.pack(fill="x", pady=10)
-        self.status_pill = tk.Label(status_row, textvariable=self.status_text,
-                                    font=("Segoe UI", 12, "bold"), padx=14, pady=8)
+        self.status_pill = tk.Label(status_row,
+                                    textvariable=self.status_text,
+                                    font=("Segoe UI", 14, "bold"), padx=14, pady=10)
         self.status_pill.pack(side="left")
         ttk.Label(status_row, textvariable=self.fps_text, style="TLabel").pack(
             side="left", padx=10)
-        ttk.Label(status_row,
-                  text="Dat camera cach 2-3m, thay toan than. Keo chuot tren video de ve vung an toan.",
-                  style="Sub.TLabel").pack(side="left", padx=10)
+        # Cau huong dan chi hien khi chua chay (an di khi dang giam sat).
+        self._hint_label = ttk.Label(
+            status_row,
+            text="Đặt camera cách 2-3m, thấy toàn thân. Kéo chuột trên video để vẽ vùng an toàn.",
+            style="Sub.TLabel")
+        self._hint_label.pack(side="left", padx=10)
+        self._hint_visible = True
 
-        # v4.1: dong ho dem nguoc khong cu dong / ngoai vung.
-        timers_row = ttk.Frame(left)
-        timers_row.pack(fill="x", pady=(0, 2))
-        ttk.Label(timers_row, textvariable=self.timers_text,
-                  style="TLabel", font=("Segoe UI", 11, "bold")).pack(side="left")
+        # v5: 3 chip dem nguoc LUON hien duoi video (fall / ra khoi vung /
+        # khong cu dong), moi chip co thanh tien do mong 4 px.
+        chips_row = ttk.Frame(left)
+        chips_row.pack(fill="x", pady=(0, 4))
+        self._chips = {}
+        for key, label in (("fall", "Té ngã"),
+                           ("outside", "Ra khỏi vùng"),
+                           ("inactive", "Không cử động")):
+            frame = tk.Frame(chips_row, borderwidth=1, relief="flat")
+            frame.pack(side="left", fill="x", expand=True, padx=2)
+            lab = tk.Label(frame, font=("Segoe UI", 11, "bold"), padx=6, pady=4)
+            lab.pack(anchor="w", fill="x")
+            bar = ui_kit.make_progress(frame)
+            bar.pack(fill="x", padx=6, pady=(0, 4))
+            self._chips[key] = (frame, lab, bar, label)
+        self._update_chips()
 
-        right = ttk.Frame(body, width=340)
+        # Lich su canh bao: bang 3 cot (Gio - Loai - Ket qua) duoi video.
+        # Bam doi vao 1 dong de mo anh/clip cua canh bao do.
+        hist = self._card(left)
+        hist.pack(fill="x", pady=(8, 0))
+        ui_kit.make_label(hist, text="Lịch sử cảnh báo", kind="section").pack(
+            anchor="w", padx=12, pady=(10, 2))
+        self.history_list = tk.Listbox(hist, height=6, font=("Segoe UI", 11),
+                                       relief="flat", borderwidth=1)
+        self.history_list.pack(fill="x", padx=12, pady=6)
+        self.history_list.bind("<Double-Button-1>", self._open_history_entry)
+        hist_row = ttk.Frame(hist, style="Card.TFrame")
+        hist_row.pack(fill="x", padx=12, pady=(0, 10))
+        ui_kit.make_button(hist_row, text="Làm mới", kind="secondary",
+                           command=self.refresh_history).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        ui_kit.make_button(hist_row, text="Mở thư mục alerts", kind="secondary",
+                           command=self.open_alerts_folder).pack(
+            side="left", fill="x", expand=True, padx=(4, 0))
+
+        # Nhat ky nam o cua so rieng (mo bang nut nay), khong chiem cho
+        # duoi video nhu v4.
+        ui_kit.make_button(left, text="📋  Xem nhật ký", kind="secondary",
+                           command=self._open_log_window).pack(
+            fill="x", pady=(8, 0))
+
+        # ----- Cot phai 360 px, cuon doc -----
+        right = ui_kit.make_scroll(body, width=360)
         right.pack(side="right", fill="y")
-        right.pack_propagate(False)
+        try:
+            right.pack_propagate(False)
+        except Exception:
+            pass
 
+        # Dieu khien — luon hien. Chi 2 nut mau day: Bat dau (xanh) / Dung (do).
         ctrl = self._card(right)
         ctrl.pack(fill="x", pady=(0, 10))
-        ttk.Label(ctrl, text="Dieu khien", style="Section.TLabel").pack(anchor="w")
-        self.btn_start = tk.Button(ctrl, text="▶  Bat dau giam sat", bg=GREEN,
-                                   fg="white", activebackground=GREEN_DARK,
-                                   font=("Segoe UI", 11, "bold"), relief="flat",
-                                   padx=10, pady=10, command=self.start)
-        self.btn_start.pack(fill="x", pady=(8, 6))
-        self.btn_stop = tk.Button(ctrl, text="■  Dung", bg=RED, fg="white",
-                                  font=("Segoe UI", 11, "bold"), relief="flat",
-                                  padx=10, pady=10, command=self.stop, state="disabled")
-        self.btn_stop.pack(fill="x", pady=(0, 6))
-        ttk.Button(ctrl, text="Test canh bao (gui 1 dot te nga gia)",
-                   command=self.test_alert).pack(fill="x", pady=2)
-        ttk.Checkbutton(ctrl, text="Am bao khi co canh bao",
-                        variable=self.alarm_var).pack(anchor="w", pady=2)
-        ttk.Checkbutton(ctrl, text="Quay clip video 10 giay khi co canh bao",
-                        variable=self.record_var).pack(anchor="w", pady=2)
+        ui_kit.make_label(ctrl, text="Điều khiển", kind="section").pack(
+            anchor="w", padx=12, pady=(10, 2))
+        self.btn_start = ui_kit.make_button(
+            ctrl, text="▶  Bắt đầu giám sát", kind="primary", command=self.start)
+        self.btn_start.pack(fill="x", padx=12, pady=(8, 6))
+        self.btn_stop = ui_kit.make_button(
+            ctrl, text="■  Dừng", kind="danger", command=self.stop)
+        self.btn_stop.pack(fill="x", padx=12, pady=(0, 6))
+        self.btn_stop.configure(state="disabled")
+        ui_kit.make_button(ctrl, text="Test cảnh báo", kind="secondary",
+                           command=self.test_alert).pack(fill="x", padx=12, pady=2)
+        self._alarm_switch = ui_kit.make_switch(
+            ctrl, "Âm báo khi có cảnh báo", self.alarm_var)
+        self._alarm_switch.pack(anchor="w", padx=12, pady=2)
+        self._record_switch = ui_kit.make_switch(
+            ctrl, "Quay clip video 10 giây khi có cảnh báo", self.record_var)
+        self._record_switch.pack(anchor="w", padx=12, pady=(2, 10))
 
-        settings = self._card(right)
-        settings.pack(fill="x", pady=(0, 10))
-        ttk.Label(settings, text="Cai dat  (giay)", style="Section.TLabel").pack(
-            anchor="w", pady=(0, 4))
-        self.entry_fall = self._entry_row(settings, "Te nga sau:", str(self.config["fall_time"]))
-        self.entry_out = self._entry_row(settings, "Ra khoi vung sau:", str(self.config["out_time"]))
-        self.entry_inactive = self._entry_row(settings, "Khong cu dong sau:", str(self.config["inactivity_time"]))
-        self.entry_skip = self._entry_row(settings, "YOLO moi N frame:", str(self.config["frame_skip"]))
-        self.test_var = tk.BooleanVar(value=bool(self.config.get("test_mode", False)))
-        ttk.Checkbutton(settings,
-                        text="Chế độ test (không cử động 30s, ra khỏi vùng 5s)",
-                        variable=self.test_var).pack(anchor="w", pady=2)
-        ttk.Label(settings,
-                  text="Khong cu dong mac dinh 300 giay = 5 phut. Bat 'Chế độ test' de test "
-                       "nhanh trong 30 giay, tat di khi dung that. YOLO moi 3 frame thi nhe CPU.",
-                  style="Muted.TLabel").pack(anchor="w", pady=4)
+        # Trang thai — luon hien: Telegram, am thanh, ban dem.
+        status_card = self._card(right)
+        status_card.pack(fill="x", pady=(0, 10))
+        ui_kit.make_label(status_card, text="Trạng thái", kind="section").pack(
+            anchor="w", padx=12, pady=(10, 2))
+        ui_kit.make_label(status_card, textvariable=self.telegram_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(status_card, textvariable=self.audio_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(status_card, textvariable=self.night_text,
+                          kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
+        # Vung an toan — luon hien: segmented 3 che do ve + nut phu.
         zone_card = self._card(right)
         zone_card.pack(fill="x", pady=(0, 10))
-        ttk.Label(zone_card, text="Vung an toan", style="Section.TLabel").pack(anchor="w")
+        ui_kit.make_label(zone_card, text="Vùng an toàn", kind="section").pack(
+            anchor="w", padx=12, pady=(10, 2))
         self.zone_text = tk.StringVar(value=self._zone_label())
-        ttk.Label(zone_card, textvariable=self.zone_text, style="Card.TLabel").pack(anchor="w")
-        ttk.Label(zone_card, textvariable=self.night_text, style="Muted.TLabel").pack(anchor="w")
-        mode_row = ttk.Frame(zone_card, style="Card.TFrame")
-        mode_row.pack(fill="x", pady=4)
-        ttk.Button(mode_row, text="Vẽ chữ nhật",
-                   command=lambda: self._set_draw_mode("rect")).pack(
-            side="left", fill="x", expand=True, padx=(0, 2))
-        ttk.Button(mode_row, text="Vẽ polygon",
-                   command=lambda: self._set_draw_mode("polygon")).pack(
-            side="left", fill="x", expand=True, padx=2)
-        ttk.Button(mode_row, text="Vẽ vùng giường",
-                   command=lambda: self._set_draw_mode("bed")).pack(
-            side="left", fill="x", expand=True, padx=(2, 0))
-        ttk.Label(zone_card,
-                  text="Polygon: bấm từng điểm trên video, bấm 'Xong polygon' để lưu. "
-                       "Vùng giường: kéo chuột như vẽ chữ nhật.",
-                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
+        ui_kit.make_label(zone_card, textvariable=self.zone_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        self._draw_segmented = ui_kit.make_segmented(
+            zone_card,
+            [("Vẽ chữ nhật", "rect"), ("Vẽ polygon", "polygon"), ("Vẽ vùng giường", "bed")],
+            command=self._set_draw_mode)
+        self._draw_segmented.pack(fill="x", padx=12, pady=4)
+        self._draw_segmented.set(self._draw_mode)
+        ui_kit.make_label(
+            zone_card,
+            text="Polygon: bấm từng điểm trên video, bấm 'Xong polygon' để lưu. "
+                 "Vùng giường: kéo chuột như vẽ chữ nhật.",
+            kind="muted").pack(anchor="w", padx=12, pady=2)
         zone_btn_row = ttk.Frame(zone_card, style="Card.TFrame")
-        zone_btn_row.pack(fill="x", pady=4)
-        ttk.Button(zone_btn_row, text="Xong polygon",
-                   command=self._finish_polygon).pack(
+        zone_btn_row.pack(fill="x", padx=12, pady=4)
+        ui_kit.make_button(zone_btn_row, text="Xong polygon", kind="secondary",
+                           command=self._finish_polygon).pack(
             side="left", fill="x", expand=True, padx=(0, 2))
-        ttk.Button(zone_btn_row, text="Xóa polygon",
-                   command=self._clear_polygon).pack(
+        ui_kit.make_button(zone_btn_row, text="Xóa polygon", kind="destructive",
+                           command=self._clear_polygon).pack(
             side="left", fill="x", expand=True, padx=2)
-        ttk.Button(zone_btn_row, text="Xóa vùng giường",
-                   command=self._clear_bed_zone).pack(
+        ui_kit.make_button(zone_btn_row, text="Xóa vùng giường", kind="destructive",
+                           command=self._clear_bed_zone).pack(
             side="left", fill="x", expand=True, padx=(2, 0))
-        ttk.Button(zone_card, text="Đặt lại vùng mặc định",
-                   command=self._reset_zone).pack(fill="x", pady=4)
+        ui_kit.make_button(zone_card, text="Đặt lại vùng mặc định",
+                           kind="destructive",
+                           command=self._reset_zone).pack(
+            fill="x", padx=12, pady=(0, 10))
 
-        audio_card = self._card(right)
-        audio_card.pack(fill="x", pady=(0, 10))
-        ttk.Label(audio_card, text="Âm thanh (YAMNet, tùy chọn)",
-                  style="Section.TLabel").pack(anchor="w")
-        self.audio_var = tk.BooleanVar(value=bool(self.config.get("audio_enabled", False)))
-        ttk.Checkbutton(audio_card, text="Bật phát hiện tiếng khóc / kêu cứu",
-                        variable=self.audio_var).pack(anchor="w", pady=2)
-        ttk.Label(audio_card, textvariable=self.audio_text,
-                  style="Card.TLabel").pack(anchor="w")
-        ttk.Label(audio_card,
-                  text="Âm thanh chỉ phân loại trên máy, không ghi file, không gửi đi. "
-                       "Cần cài thêm tensorflow-hub + sounddevice (xem README). "
-                       "Thiếu thư viện thì app vẫn chạy, chỉ báo 'Âm thanh: tắt'.",
-                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
+        # Cai dat / Telegram / Ban quyen / Am thanh: mac dinh THU GON.
+        settings_body = self._collapsible(right, "Cài đặt")
+        self.entry_fall = self._entry_row(settings_body, "Té ngã sau:", str(self.config["fall_time"]))
+        self.entry_out = self._entry_row(settings_body, "Ra khỏi vùng sau:", str(self.config["out_time"]))
+        self.entry_inactive = self._entry_row(settings_body, "Không cử động sau:", str(self.config["inactivity_time"]))
+        self.entry_skip = self._entry_row(settings_body, "YOLO mỗi N frame:", str(self.config["frame_skip"]))
+        self.test_var = tk.BooleanVar(value=bool(self.config.get("test_mode", False)))
+        ui_kit.make_switch(
+            settings_body, "Chế độ test (không cử động 30s, ra khỏi vùng 5s)",
+            self.test_var).pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(
+            settings_body,
+            text="Không cử động mặc định 300 giây = 5 phút. Bật 'Chế độ test' để test "
+                 "nhanh trong 30 giây, tắt đi khi dùng thật. YOLO mỗi 3 frame thì nhẹ CPU.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
-        tele = self._card(right)
-        tele.pack(fill="x", pady=(0, 10))
-        ttk.Label(tele, text="Telegram", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
-        self.entry_token = self._entry_row(tele, "Token:", self.config["telegram_token"], show="*")
-        self.entry_chat = self._entry_row(tele, "Chat ID:", self.config["telegram_chat_id"])
+        tele_body = self._collapsible(right, "Telegram")
+        self.entry_token = self._entry_row(tele_body, "Token:", self.config["telegram_token"], show="*")
+        self.entry_chat = self._entry_row(tele_body, "Chat ID:", self.config["telegram_chat_id"])
         self.entry_second_chat = self._entry_row(
-            tele, "Chat ID người 2:", self.config.get("second_chat_id", ""))
-        ttk.Label(tele,
-                  text="Người 2 nhận báo KHẨN và nhận leo thang sau "
-                       f"{self.config.get('escalation_minutes', 5):.0f} phút không ai xác nhận. "
-                       "Để trống nếu chỉ có 1 người nhận.",
-                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
-        btn_row = ttk.Frame(tele, style="Card.TFrame")
-        btn_row.pack(fill="x", pady=6)
-        ttk.Button(btn_row, text="Luu cai dat", command=self.save_settings).pack(
+            tele_body, "Chat ID người 2:", self.config.get("second_chat_id", ""))
+        ui_kit.make_label(
+            tele_body,
+            text="Người 2 nhận báo KHẨN và nhận leo thang sau "
+                 f"{self.config.get('escalation_minutes', 5):.0f} phút không ai xác nhận. "
+                 "Để trống nếu chỉ có 1 người nhận.",
+            kind="muted").pack(anchor="w", padx=12, pady=2)
+        tele_row = ttk.Frame(tele_body, style="Card.TFrame")
+        tele_row.pack(fill="x", padx=12, pady=(6, 10))
+        ui_kit.make_button(tele_row, text="Lưu cài đặt", kind="confirm",
+                           command=self.save_settings).pack(
             side="left", fill="x", expand=True, padx=(0, 4))
-        ttk.Button(btn_row, text="Test Telegram", command=self.test_telegram).pack(
+        ui_kit.make_button(tele_row, text="Test Telegram", kind="secondary",
+                           command=self.test_telegram).pack(
             side="left", fill="x", expand=True, padx=(4, 0))
 
-        lic = self._card(right)
-        lic.pack(fill="x", pady=(0, 10))
-        ttk.Label(lic, text="Ban quyen", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
-        self.entry_license = self._entry_row(lic, "Ma ban quyen:", self.config.get("license_key", ""))
-        ttk.Button(lic, text="Kich hoat ma", command=self.activate_license).pack(fill="x", pady=4)
-        ttk.Label(lic, text="Dung thu 7 ngay tu lan chay dau. Ma demo bat dau bang CAMERA-AI-.",
-                  style="Muted.TLabel").pack(anchor="w")
+        lic_body = self._collapsible(right, "Bản quyền")
+        self.entry_license = self._entry_row(lic_body, "Mã bản quyền:", self.config.get("license_key", ""))
+        ui_kit.make_button(lic_body, text="Kích hoạt mã", kind="confirm",
+                           command=self.activate_license).pack(
+            fill="x", padx=12, pady=4)
+        ui_kit.make_label(
+            lic_body, text="Dùng thử 7 ngày từ lần chạy đầu. Mã demo bắt đầu bằng CAMERA-AI-.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
-        hist = self._card(right)
-        hist.pack(fill="both", expand=True)
-        ttk.Label(hist, text="Lich su canh bao", style="Section.TLabel").pack(anchor="w")
-        self.history_list = tk.Listbox(hist, height=7, font=("Segoe UI", 9),
-                                       relief="flat", borderwidth=1)
-        self.history_list.pack(fill="both", expand=True, pady=6)
-        hist_row = ttk.Frame(hist, style="Card.TFrame")
-        hist_row.pack(fill="x")
-        ttk.Button(hist_row, text="Lam moi", command=self.refresh_history).pack(
-            side="left", fill="x", expand=True, padx=(0, 4))
-        ttk.Button(hist_row, text="Mo thu muc alerts", command=self.open_alerts_folder).pack(
-            side="left", fill="x", expand=True, padx=(4, 0))
+        audio_body = self._collapsible(right, "Âm thanh")
+        self.audio_var = tk.BooleanVar(value=bool(self.config.get("audio_enabled", False)))
+        ui_kit.make_switch(audio_body, "Bật phát hiện tiếng khóc / kêu cứu",
+                           self.audio_var).pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(
+            audio_body,
+            text="Âm thanh chỉ phân loại trên máy, không ghi file, không gửi đi. "
+                 "Cần cài thêm tensorflow-hub + sounddevice (xem README). "
+                 "Thiếu thư viện thì app vẫn chạy, chỉ báo 'Âm thanh: tắt'.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
+
         self.refresh_history()
+        self._update_telegram_label()
 
-        log_card = self._card(left)
-        log_card.pack(fill="x", pady=(10, 0))
-        ttk.Label(log_card, text="Nhat ky", style="Section.TLabel").pack(anchor="w")
-        self.log_box = scrolledtext.ScrolledText(log_card, width=80, height=5,
-                                                 font=("Segoe UI", 9), relief="flat",
-                                                 borderwidth=1)
-        self.log_box.pack(fill="both", expand=True, pady=6)
+    # ---------- The thu gon (collapsible) — v5 ----------
+    def _collapsible(self, parent, title):
+        """Tao 1 the co nut tieu de bam de mo/thu gon. Mac dinh THU GON.
+        Tra ve khung body (con cua the) de them widget vao."""
+        card = self._card(parent)
+        card.pack(fill="x", pady=(0, 10))
+        btn = ui_kit.make_button(card, text=f"▸  {title}", kind="secondary",
+                                 command=lambda t=title: self._toggle_section(t))
+        btn.pack(fill="x", padx=12, pady=(8, 4))
+        body = ttk.Frame(card, style="Card.TFrame")
+        body.pack(fill="x", pady=(0, 8))
+        body.pack_forget()  # mac dinh thu gon
+        self._sections[title] = (body, btn, False)
+        return body
+
+    def _toggle_section(self, title):
+        """Mo/thu gon 1 the cai dat."""
+        entry = self._sections.get(title)
+        if not entry:
+            return
+        body, btn, expanded = entry
+        expanded = not expanded
+        if expanded:
+            body.pack(fill="x", pady=(0, 8))
+            btn.configure(text=f"▾  {title}")
+        else:
+            body.pack_forget()
+            btn.configure(text=f"▸  {title}")
+        self._sections[title] = (body, btn, expanded)
+
+    # ---------- Chip dem nguoc 3 loai — v5 ----------
+    def _set_chip(self, key, seconds, target, label):
+        """Cap nhat 1 chip: binh thuong (xam) / dang dem (vang) / vuot
+        nguong (do). Trang thai luon co ca mau + chu + ky hieu, khong
+        bao gio chi dung mau."""
+        frame, lab, bar, _ = self._chips[key]
+        target = float(target) if target else 0.0
+        if target > 0 and seconds >= target:
+            frame.configure(bg=self.theme["alert_bg"])
+            lab.configure(bg=self.theme["alert_bg"], fg=RED)
+            lab.configure(text=f"✖ {label}: {seconds:.0f} / {target:.0f} s")
+            ui_kit.set_progress(bar, 1.0, color=RED)
+        elif seconds > 0.5:
+            frame.configure(bg=ui_kit.AMBER_BG)
+            lab.configure(bg=ui_kit.AMBER_BG, fg=ui_kit.AMBER_TEXT)
+            lab.configure(text=f"▲ {label}: {seconds:.0f} / {target:.0f} s")
+            ui_kit.set_progress(bar, seconds / target if target else 0.0,
+                                color=ui_kit.AMBER)
+        else:
+            frame.configure(bg=self.theme["pill_bg"])
+            lab.configure(bg=self.theme["pill_bg"], fg=self.theme["muted"])
+            lab.configure(text=f"● {label}: — / {target:.0f} s")
+            ui_kit.set_progress(bar, 0.0, color=ui_kit.GREEN)
+
+    def _update_chips(self):
+        """Cap nhat 3 chip tu _last_timers (worker loop dien moi frame).
+        Giu cap nhat ca timers_text (tuong thich v4.1) va badge ban dem."""
+        t = self._last_timers
+        try:
+            if t is not None:
+                txt = (f"Không cử động: {t['inactive_seconds']:.0f}s / "
+                       f"{t['inactive_target']:.0f}s  •  Ngoài vùng: "
+                       f"{t['outside_seconds']:.0f}s / "
+                       f"{t['outside_target']:.0f}s")
+                if t.get("missing_seconds", 0.0) >= 2.0:
+                    txt += (f"  •  KHÔNG THẤY NGƯỜI "
+                            f"{t['missing_seconds']:.0f}s")
+                self.timers_text.set(txt)
+        except Exception:
+            pass
+        if t is None:
+            fall_s, fall_t = 0.0, float(self.config.get("fall_time", 3.0))
+            out_s, out_t = 0.0, float(self.config.get("out_time", 5.0))
+            inact_s, inact_t = 0.0, float(self.config.get("inactivity_time", 300.0))
+        else:
+            fall_s = t.get("fall_seconds", 0.0)
+            fall_t = t.get("fall_target", float(self.config.get("fall_time", 3.0)))
+            out_s = t.get("outside_seconds", 0.0)
+            out_t = t.get("outside_target", float(self.config.get("out_time", 5.0)))
+            inact_s = t.get("inactive_seconds", 0.0)
+            inact_t = t.get("inactive_target",
+                            float(self.config.get("inactivity_time", 300.0)))
+        try:
+            self._set_chip("fall", fall_s, fall_t, "Té ngã")
+            self._set_chip("outside", out_s, out_t, "Ra khỏi vùng")
+            self._set_chip("inactive", inact_s, inact_t, "Không cử động")
+        except Exception:
+            pass
+        # Badge ban dem o header (chi hien 22h-05h).
+        try:
+            if is_night_time(time.time(), int(self.config.get("night_start", 22)),
+                             int(self.config.get("night_end", 5))):
+                self.night_badge_text.set("🌙 Ban đêm")
+            else:
+                self.night_badge_text.set("")
+        except Exception:
+            pass
+
+    def _update_telegram_label(self):
+        """Dong trang thai Telegram o the Trang thai (cot phai)."""
+        if self.config.get("telegram_token") and self.config.get("telegram_chat_id"):
+            self.telegram_text.set("Telegram: ● Đã kết nối")
+        else:
+            self.telegram_text.set("Telegram: ○ Chưa cấu hình")
+
+    # ---------- Cua so Nhat ky rieng — v5 ----------
+    def _open_log_window(self):
+        """Mo cua so Nhat ky (textbox chi doc). Log van ghi vao bo dem
+        ke ca khi cua so chua mo, mo len se thay du lich su."""
+        if getattr(self, "_log_window", None) is not None:
+            try:
+                if self._log_window.winfo_exists():
+                    self._log_window.lift()
+                    self._log_window.focus_set()
+                    return
+            except Exception:
+                pass
+            # Cua so cu da bi huy kieu khac (khong qua nut X): reset
+            # tham chieu chet truoc khi tao cua so moi.
+            self._log_window = None
+            self.log_box = None
+        win = ui_kit.make_toplevel(self.root)
+        win.title("Nhật ký - Camera AI")
+        win.geometry("700x400")
+        self._log_window = win
+        self.log_box = ui_kit.make_textbox(win)
+        self.log_box.pack(fill="both", expand=True, padx=10, pady=10)
+        for line in list(getattr(self, "_log_lines", [])):
+            ui_kit.append_text(self.log_box, line)
+        ui_kit.style_textbox(self.log_box, self.theme["list_bg"],
+                             self.theme["text"])
+
+        def _on_close_log():
+            self.log_box = None
+            self._log_window = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _on_close_log)
+
+    # ---------- Mo anh/clip tu lich su — v5 ----------
+    def _open_history_entry(self, event=None):
+        """Bam doi vao 1 dong lich su -> mo anh/clip cua canh bao do."""
+        try:
+            sel = self.history_list.curselection()
+            if not sel:
+                return
+            entries = self.history.recent(20)
+            if sel[0] >= len(entries):
+                return
+            e = entries[sel[0]]
+            path = e.get("video") or e.get("photo") or ""
+            if path and os.path.exists(path):
+                try:
+                    os.startfile(os.path.abspath(path))  # Windows
+                except Exception:
+                    messagebox.showinfo("Cảnh báo",
+                                        f"Ảnh/clip lưu ở:\n{os.path.abspath(path)}")
+            else:
+                messagebox.showinfo("Lịch sử",
+                                    "Cảnh báo này không có ảnh/clip lưu kèm.")
+        except Exception as ex:
+            log.warning("Khong mo duoc muc lich su: %s", ex)
+
 
     def _zone_label(self):
         z = self._zone
@@ -526,6 +779,14 @@ class CameraApp:
 
     def _set_draw_mode(self, mode):
         self._draw_mode = mode
+        # v5: dong bo nut segmented dang chon (khi goi tu code, khong
+        # phai tu nut bam).
+        seg = getattr(self, "_draw_segmented", None)
+        if seg is not None:
+            try:
+                seg.set(mode)
+            except Exception:
+                pass
         names = {"rect": "vẽ chữ nhật", "polygon": "vẽ polygon (bấm từng điểm)",
                  "bed": "vẽ vùng giường (kéo chuột)"}
         self.log(f"Chế độ vẽ: {names.get(mode, mode)}")
@@ -633,12 +894,16 @@ class CameraApp:
 
     # ---------- Log / trang thai ----------
     def log(self, text):
+        # v5: log luon ghi vao bo dem (toi da 500 dong); neu cua so
+        # Nhat ky dang mo thi ghi tiep vao textbox, neu chua mo thi
+        # mo len se thay du lich su.
         t = time.strftime("%H:%M:%S")
-        try:
-            self.log_box.insert("end", f"[{t}] {text}\n")
-            self.log_box.see("end")
-        except Exception:
-            pass
+        line = f"[{t}] {text}\n"
+        self._log_lines.append(line)
+        if len(self._log_lines) > 500:
+            del self._log_lines[:-500]
+        if getattr(self, "log_box", None) is not None:
+            ui_kit.append_text(self.log_box, line)
         log.info(text)
 
     def _refresh_status_pill(self):
@@ -655,6 +920,19 @@ class CameraApp:
         self.last_status = text
         self.status_text.set(text)
         self._refresh_status_pill()
+        # v5: cau huong dan chi hien khi chua chay; dang giam sat thi
+        # an di de trang thai la thu to nhat tren man hinh.
+        hint = getattr(self, "_hint_label", None)
+        if hint is not None:
+            try:
+                if self.running and self._hint_visible:
+                    hint.pack_forget()
+                    self._hint_visible = False
+                elif not self.running and not self._hint_visible:
+                    hint.pack(side="left", padx=10)
+                    self._hint_visible = True
+            except Exception:
+                pass
 
     def _update_license_label(self):
         if license_mod is None:
@@ -666,8 +944,10 @@ class CameraApp:
         try:
             self.history_list.delete(0, "end")
             for e in self.history.recent(20):
+                hh = e.get('time', '').split()[-1] if e.get('time') else ""
                 self.history_list.insert(
-                    "end", f"{e.get('time', '')}  {e.get('kind', '')}: {e.get('text', '')}")
+                    "end",
+                    f"{hh:<9} {e.get('kind', ''):<9} {e.get('text', '')}")
         except Exception as e:
             log.warning("Khong doc duoc lich su: %s", e)
 
@@ -696,6 +976,7 @@ class CameraApp:
             self.config["license_key"] = self.entry_license.get().strip()
             save_config(self.config)
             self._update_license_label()
+            self._update_telegram_label()
             messagebox.showinfo("Thanh cong", "Da luu cai dat!")
             self.log("Da luu cai dat")
             return True
@@ -799,8 +1080,8 @@ class CameraApp:
         # v4: am thanh - tuy chon, tat mac dinh, thieu model/mic thi van chay.
         self._start_audio()
         self.running = True
-        self.btn_start.config(state="disabled")
-        self.btn_stop.config(state="normal")
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
         self._set_status("Dang giam sat...")
         self.log("Bat dau giam sat")
         self.worker = threading.Thread(target=self._worker_loop, daemon=True)
@@ -820,8 +1101,8 @@ class CameraApp:
             except Exception:
                 pass
             self.cap = None
-        self.btn_start.config(state="normal")
-        self.btn_stop.config(state="disabled")
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
         self._set_status("Da dung")
         self.log("Da dung giam sat")
 
@@ -1080,6 +1361,9 @@ class CameraApp:
                                              self._eff_out),
                     "missing_seconds": st.get("missing_seconds", 0.0),
                     "person_found": st.get("person_found", False),
+                    # v5: chip dem nguoc te nga can them 2 so nay.
+                    "fall_seconds": st.get("fall_seconds", 0.0),
+                    "fall_target": float(self.config.get("fall_time", 3.0)),
                 }
                 if st["person_found"] and st["valid_box"]:
                     if st["lying"]:
@@ -1272,19 +1556,9 @@ class CameraApp:
                 _, msg = item
                 messagebox.showerror("Loi", msg)
                 self.log(msg)
-        # v4: nhan ban dem + kiem tra leo thang dinh ky (moi 5 giay).
-        # v4.1: cap nhat dong ho dem nguoc khong cu dong / ngoai vung.
+        # v5: cap nhat 3 chip dem nguoc + badge ban dem (ke ca timers_text).
         try:
-            t = self._last_timers
-            if t is not None:
-                txt = (f"Không cử động: {t['inactive_seconds']:.0f}s / "
-                       f"{t['inactive_target']:.0f}s  •  Ngoài vùng: "
-                       f"{t['outside_seconds']:.0f}s / "
-                       f"{t['outside_target']:.0f}s")
-                if t.get("missing_seconds", 0.0) >= 2.0:
-                    txt += (f"  •  KHÔNG THẤY NGƯỜI "
-                            f"{t['missing_seconds']:.0f}s")
-                self.timers_text.set(txt)
+            self._update_chips()
         except Exception:
             pass
         try:
@@ -1345,6 +1619,6 @@ class CameraApp:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    root = ui_kit.make_root()
     app = CameraApp(root)
     root.mainloop()

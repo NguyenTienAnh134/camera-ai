@@ -11,6 +11,8 @@ mediapipe>=1.2
 # mediapipe loi, app van chay duoc bang box-only (chi bao nham nhieu hon).
 # torch CPU se duoc cai theo ultralytics. Tren laptop cu (vi du GeForce 940M),
 # dung ban CPU, khong can CUDA.
+# --- v5, giao dien dep: CustomTkinter (MIT) ---
+customtkinter==5.2.2  # giao dien v5; thieu thi app van chay bang ttk (fallback)
 # --- v4, tuy chon: phat hien tieng khoc / keu cuu bang YAMNet ---
 # YAMNet (Apache-2.0) can tensorflow-hub (tai model lan dau, can mang)
 # va sounddevice (doc mic). MAC DINH TAT trong config (audio_enabled=false)

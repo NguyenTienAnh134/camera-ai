@@ -1,7 +1,7 @@
 # Camera AI — Giám sát trẻ em và người già (bản Windows cho gia đình)
 
-**Bản v4** — xem `TEST_REPORT_v4.md` để biết những gì đã đổi và đã test.
-(v3: `TEST_REPORT_v3.md`.)
+**Bản v5** — giao diện mới (CustomTkinter + fallback ttk), xem `TEST_REPORT_v5.md`.
+(v4: `TEST_REPORT_v4.md`; v3: `TEST_REPORT_v3.md`.)
 
 Phần mềm chạy trên laptop Windows, dùng camera (webcam hoặc camera USB) để
 trông trẻ em và người già trong nhà. Video được xử lý **ngay trên máy**,
@@ -27,6 +27,23 @@ Mỗi cảnh báo:
 - Nếu tình trạng nguy hiểm vẫn tiếp tục, **cứ 5 phút gửi tiếp 1 đợt 3 lần**.
 - Mỗi tin Telegram có nút **“✅ Đã nhận - Dừng cảnh báo”**. Người nhận bấm nút
   này thì app dừng gửi loại cảnh báo đó, tới khi có nguy hiểm mới thì báo lại.
+
+## Tính năng mới v5 — giao diện (xem UI_PLAN_v5.md, TEST_REPORT_v5.md)
+
+Giao diện viết lại bằng **CustomTkinter** (MIT, `customtkinter==5.2.2`,
+cài bằng `pip install -r requirements.txt`). **Chưa cài CustomTkinter
+thì app vẫn chạy đầy đủ tính năng bằng giao diện ttk cũ** — chỉ kém đẹp
+hơn, không mất tính năng nào.
+
+| Đổi mới | Cách hoạt động |
+|---|---|
+| **Trạng thái to, rõ** | Pill trạng thái 14 bold ngay dưới video (● BÌNH THƯỜNG / ▲ Sắp báo / ✖ TÉ NGÃ! / 🚨 KHẨN), luôn có cả màu + chữ + ký hiệu, không bao giờ chỉ dùng màu |
+| **3 chip đếm ngược luôn hiện** | Dưới video: Té ngã —/3 s, Ra khỏi vùng —/5 s, Không cử động 12/30 s, kèm thanh tiến độ mỏng. Đang đếm thì vàng, vượt ngưỡng thì đỏ — nhìn chip là biết app có đang đếm không |
+| **Nút to, hiện đại** | Bắt đầu (xanh) / Dừng (đỏ) cao 56 px, bo tròn 12 px, chữ 13 bold; các nút còn lại là nút viền/trong suốt, không tranh chỗ với nút chính |
+| **Cột phải cuộn, gọn hơn** | Cửa sổ 1280×800 (tối thiểu 1100×700, vừa màn 1366×768). Cột phải 360 px cuộn dọc: Điều khiển + Trạng thái + Vùng an toàn luôn hiện; Cài đặt / Telegram / Bản quyền / Âm thanh mặc định **thu gọn**, bấm để mở |
+| **Vẽ vùng bằng segmented** | 1 nút chọn 3 chế độ: Vẽ chữ nhật / Vẽ polygon / Vẽ vùng giường (thay 3 nút rời rạc). Âm báo / quay clip / chế độ test dùng **công tắc** to, dễ bấm hơn checkbox nhỏ |
+| **Lịch sử dưới video** | Bảng 3 cột (Giờ · Loại · Kết quả) ngay dưới video; **bấm đúp 1 dòng để mở ảnh/clip** của cảnh báo đó |
+| **Nhật ký ở cửa sổ riêng** | Nút “Xem nhật ký” mở cửa sổ riêng; log vẫn ghi đầy đủ kể cả khi chưa mở cửa sổ |
 
 ## Tính năng mới v4 (xem RESEARCH.md §8–§10)
 
