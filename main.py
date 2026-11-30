@@ -1,4 +1,4 @@
-# main.py — Camera AI v3, ban chay khong giao dien (headless).
+# main.py — Camera AI v4, ban chay khong giao dien (headless).
 # Dung khi muon chay tren laptop cu, hoac chay ngam, hoac test nhanh.
 # App Windows co giao dien: chay app.py thay vi file nay.
 #
@@ -8,11 +8,15 @@
 # v3: YOLO moi 3 frame (frame_skip), hop nguoi lon nhat, ghi clip video
 # 10 giay khi co canh bao, lich su vao alerts/history.json, mat camera
 # thi thu mo lai thay vi dung ngay.
+# v4: nam lau sau te = bao KHAN (90 giay, gui ca nguoi thu 2), leo thang
+# 2 nguoi sau 5 phut khong xac nhan, vung polygon + ban dem (bao nhanh
+# 2 giay, tang sang frame), van toc roi + vung giuong, am thanh YAMNet
+# tuy chon (tat mac dinh, xem audio_alert.py).
 #
 # Cai dat Telegram: copy telegram_config.example.py thanh telegram_config.py
 # va dien TOKEN / CHAT_ID, hoac dien vao config.json (xem config.example.json).
 # Neu chua cau hinh Telegram, app van chay, chi keu bip va luu anh vao alerts/.
-"""Headless monitor v3: fall + safe zone + inactivity, Telegram 3x / 5 min, ack."""
+"""Headless monitor v4: fall + safe zone + inactivity, Telegram 3x / 5 min, ack."""
 import os
 import time
 
@@ -20,8 +24,8 @@ import cv2
 
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
-    AlertManager, DetectorState, VideoClipRecorder, is_valid_person_box,
-    should_run_detection,
+    AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
+    is_night_time, is_valid_person_box, should_run_detection,
 )
 
 
@@ -36,7 +40,15 @@ def _beep():
 def _load_config():
     cfg = {"fall_time": 3.0, "out_time": 5.0, "inactivity_time": 30.0,
            "frame_skip": 3, "safe_zone": [0.15, 0.20, 0.85, 0.95],
-           "alarm_sound": True, "record_video": True}
+           "alarm_sound": True, "record_video": True,
+           # v4
+           "long_lying_time": 90.0, "escalation_minutes": 5.0,
+           "second_chat_id": "", "audio_enabled": False,
+           "audio_threshold": 0.08, "night_start": 22, "night_end": 5,
+           "night_out_time": 2.0, "safe_zone_polygon": [], "bed_zone": [],
+           # v4.1: che do test (khong cu dong 30s thay vi 300s) +
+           # bien mat khoi khung hinh bao lau thi tinh la roi vung.
+           "test_mode": False, "missing_zone_time": 10.0}
     try:
         import json
         if os.path.exists("config.json"):
@@ -97,17 +109,57 @@ def main():
     manager = AlertManager(
         repeat=ALERT_REPEAT, interval=ALERT_INTERVAL, cooldown=ALERT_COOLDOWN,
         sender=sender, ack_check=ack_check, saver=saver, beeper=beeper,
+        # v4: leo thang cho nguoi thu 2
+        escalation_sender=(lambda t, p, k: telegram_alert.send_to_second_chat(
+            f"{t}\n(Lưu ý: đã {cfg.get('escalation_minutes', 5)} phút mà chưa ai xác nhận)",
+            p, kind=k)) if has_telegram else None,
+        escalation_minutes=float(cfg.get("escalation_minutes", 5.0)),
     )
     detector = DetectorState(
         fall_time=float(cfg["fall_time"]),
-        out_time=float(cfg["out_time"]),
-        inactivity_time=float(cfg["inactivity_time"]),
+        out_time=(5.0 if cfg.get("test_mode") else float(cfg["out_time"])),
+        inactivity_time=(
+            30.0 if cfg.get("test_mode") else float(cfg["inactivity_time"])),
+        # v4
+        long_lying_time=float(cfg.get("long_lying_time", 90.0)),
+        bed_zone=cfg.get("bed_zone", []),
+        safe_polygon=cfg.get("safe_zone_polygon", []),
+        safe_zone=tuple(cfg.get("safe_zone", [0.15, 0.20, 0.85, 0.95])),
+        night_start=int(cfg.get("night_start", 22)),
+        night_end=int(cfg.get("night_end", 5)),
+        night_out_time=float(cfg.get("night_out_time", 2.0)),
+        # v4.1
+        missing_zone_time=float(cfg.get("missing_zone_time", 10.0)),
     )
+    if cfg.get("test_mode"):
+        print("Che do test: khong cu dong 30s, ra khoi vung 5s")
     history = AlertHistory()
     recorder = VideoClipRecorder()
     print("Camera AI dang chay. Bam q de dung.")
     print(f"Telegram: {'bat' if has_telegram else 'tat (chua cau hinh)'}")
     print(f"YOLO moi {frame_skip} frame, vung an toan: {zone}")
+
+    # v4: am thanh YAMNet tuy chon, tat mac dinh.
+    audio_monitor = None
+    if cfg.get("audio_enabled", False):
+        try:
+            import audio_alert
+            audio_monitor = audio_alert.AudioMonitor(
+                on_cry=lambda s: print(
+                    f"CANH BAO: Phat hien tieng khoc / keu cuu (diem {s:.2f})"),
+                threshold=float(cfg.get("audio_threshold", 0.08)))
+            if audio_monitor.start():
+                print("Am thanh YAMNet: dang nghe")
+            else:
+                print(f"Am thanh: tat ({audio_monitor.status})")
+                audio_monitor = None
+        except Exception as e:
+            print(f"Am thanh: tat ({e})")
+
+    last_alert_text = {}
+    last_alert_photo = {}
+    last_escalation_check = 0.0
+    last_timer_print = 0.0  # v4.1: in dong ho dem nguoc moi 5 giay
 
     frame_index = 0
     last_box = None
@@ -137,6 +189,14 @@ def main():
         zx2 = int(w_frame * zone[2])
         zy2 = int(h_frame * zone[3])
         now = time.time()
+        # v4: ban dem + frame toi thi tang sang truoc khi detect.
+        try:
+            import numpy as np
+            if is_night_time(now, int(cfg.get("night_start", 22)),
+                             int(cfg.get("night_end", 5))) and float(np.mean(frame)) < 60:
+                frame = enhance_dark_frame(frame)
+        except Exception:
+            pass
 
         if should_run_detection(frame_index, frame_skip):
             box = None
@@ -172,6 +232,9 @@ def main():
             if video_path and has_telegram:
                 import telegram_alert as _ta
                 _ta.send_telegram_video(video_path, caption=text, kind=kind)
+            # v4: nho lai de leo thang cho nguoi thu 2.
+            last_alert_text[kind] = text
+            last_alert_photo[kind] = last_photo.get("path")
 
         if box is not None and st["valid_box"]:
             x1, y1, x2, y2 = box
@@ -181,12 +244,20 @@ def main():
                     _after_trigger("fall", "CANH BAO: Phat hien te nga!")
             elif st["fall_seconds"] == 0 and clear_ack_fn:
                 clear_ack_fn("fall")
-            if st["outside"]:
-                status_list.append("ROI VUNG AN TOAN!")
-                if manager.trigger("zone", "CANH BAO: Roi khoi vung an toan!", frame):
-                    _after_trigger("zone", "CANH BAO: Roi khoi vung an toan!")
-            elif st["outside_seconds"] == 0 and clear_ack_fn:
-                clear_ack_fn("zone")
+            # v4: nam lau sau te -> bao KHAN (1 lan / su kien) + nguoi thu 2.
+            if st.get("urgent_due"):
+                status_list.append("KHAN: NAM LAU SAU TE!")
+                urgent_text = (f"🚨 KHẨN: Người bị ngã đã nằm yên "
+                               f"{int(st['fall_seconds'])} giây mà chưa tự dậy được! "
+                               f"Hãy kiểm tra ngay.")
+                if manager.trigger("urgent", urgent_text, frame):
+                    detector.mark_urgent_sent()
+                    _after_trigger("urgent", urgent_text)
+                    if has_telegram:
+                        import telegram_alert as _ta
+                        _ta.send_to_second_chat(
+                            urgent_text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
+                            last_photo.get("path"), kind="urgent")
             if st["inactive"]:
                 status_list.append("KHONG CU DONG LAU!")
                 if manager.trigger("inactive", "CANH BAO: Khong cu dong lau!", frame):
@@ -194,12 +265,67 @@ def main():
             elif st["inactive_seconds"] < 1.0 and clear_ack_fn:
                 clear_ack_fn("inactive")
 
+        # v4.1: roi vung phai bao CA KHI khong thay nguoi nua (di khoi
+        # khung hinh / di ra khoi phong). Truoc day khoi nay chi chay
+        # khi box is not None nen di khoi khung hinh la mat canh bao.
+        if st["outside"]:
+            if box is not None:
+                status_list.append("ROI VUNG AN TOAN!")
+                if manager.trigger("zone", "CANH BAO: Roi khoi vung an toan!", frame):
+                    _after_trigger("zone", "CANH BAO: Roi khoi vung an toan!")
+            else:
+                status_list.append("KHONG THAY NGUOI - ROI VUNG AN TOAN!")
+                if manager.trigger(
+                        "zone",
+                        "CANH BAO: Khong thay nguoi trong vung an toan "
+                        "(co the da roi khoi phong)!", frame):
+                    _after_trigger(
+                        "zone",
+                        "CANH BAO: Khong thay nguoi trong vung an toan!")
+        elif st["outside_seconds"] == 0 and clear_ack_fn:
+            clear_ack_fn("zone")
+        if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
+            status_list.append("KHONG THAY NGUOI")
+
+        # v4.1: in dong ho dem nguoc moi 5 giay de thay tinh nang dang chay.
+        if now - last_timer_print >= 5.0:
+            last_timer_print = now
+            print(f"Khong cu dong: {st['inactive_seconds']:.0f}s / "
+                  f"{detector.inactivity_time:.0f}s  •  Ngoai vung: "
+                  f"{st['outside_seconds']:.0f}s / "
+                  f"{st.get('out_time_effective', detector.out_time):.0f}s"
+                  + (f"  •  KHONG THAY NGUOI {st.get('missing_seconds', 0.0):.0f}s"
+                     if st.get("missing_seconds", 0.0) >= 2.0 else ""))
+
+        if box is not None and st["valid_box"]:
+            x1, y1, x2, y2 = box
             color = (0, 0, 255) if status_list else (0, 255, 0)
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
             cv2.circle(frame, (cx, cy), 5, color, -1)
 
-        cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), (0, 255, 0), 2)
+        # v4: kiem tra leo thang moi 5 giay.
+        if now - last_escalation_check >= 5.0:
+            last_escalation_check = now
+            for _kind, _text in list(last_alert_text.items()):
+                if manager.check_escalation(_kind, _text,
+                                            last_alert_photo.get(_kind)):
+                    print(f"Da leo thang canh bao {_kind} cho nguoi thu 2")
+
+        # v4: ve vung polygon / giuong thay vi chi chu nhat.
+        poly = cfg.get("safe_zone_polygon", [])
+        if poly and len(poly) >= 3:
+            import numpy as np
+            pts = np.array([[(int(p[0] * w_frame), int(p[1] * h_frame))]
+                            for p in poly], dtype=np.int32)
+            cv2.polylines(frame, [pts], True, (0, 255, 0), 2)
+        else:
+            cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), (0, 255, 0), 2)
+        bed = cfg.get("bed_zone", [])
+        if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
+            cv2.rectangle(frame, (int(bed[0] * w_frame), int(bed[1] * h_frame)),
+                          (int(bed[2] * w_frame), int(bed[3] * h_frame)),
+                          (255, 0, 0), 2)
         cv2.putText(frame, "VUNG AN TOAN", (zx1 + 10, zy1 + 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         text = " | ".join(status_list) if status_list else "BINH THUONG"
@@ -211,6 +337,11 @@ def main():
         if cv2.waitKey(1) == ord("q"):
             break
 
+    if audio_monitor is not None:
+        try:
+            audio_monitor.stop()
+        except Exception:
+            pass
     cap.release()
     cv2.destroyAllWindows()
 

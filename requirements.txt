@@ -11,6 +11,12 @@ mediapipe>=1.2
 # mediapipe loi, app van chay duoc bang box-only (chi bao nham nhieu hon).
 # torch CPU se duoc cai theo ultralytics. Tren laptop cu (vi du GeForce 940M),
 # dung ban CPU, khong can CUDA.
+# --- v4, tuy chon: phat hien tieng khoc / keu cuu bang YAMNet ---
+# YAMNet (Apache-2.0) can tensorflow-hub (tai model lan dau, can mang)
+# va sounddevice (doc mic). MAC DINH TAT trong config (audio_enabled=false)
+# nen khong can cai 2 dong nay de chay app; chi cai neu muon bat am thanh.
+# tensorflow-hub>=0.16
+# sounddevice>=0.4
 # PyInstaller chi can khi dong goi .exe (xem BUILD_WINDOWS.md), khong can
 # de chay app.py / main.py.
 # pyinstaller>=6.0

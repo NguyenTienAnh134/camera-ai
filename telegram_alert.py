@@ -25,7 +25,8 @@ import time
 
 import requests
 
-_ACK = {"fall": False, "zone": False, "inactive": False}
+_ACK = {"fall": False, "zone": False, "inactive": False,
+        "urgent": False, "cry": False}
 _ACK_LOCK = threading.Lock()
 _last_update_id = 0
 _listener_started = False
@@ -54,6 +55,26 @@ def _load_credentials():
     return "", ""
 
 
+def get_second_chat_id():
+    """Chat ID nguoi thu 2 (leo thang / bao KHAN), '' neu chua cau hinh.
+    Doc tu config.json (second_chat_id) hoac telegram_config.py
+    (SECOND_CHAT_ID). Khong bao gio in token."""
+    try:
+        if os.path.exists("config.json"):
+            with open("config.json", "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            second = str(cfg.get("second_chat_id") or "").strip()
+            if second:
+                return second
+    except Exception:
+        pass
+    try:
+        from telegram_config import SECOND_CHAT_ID
+        return str(SECOND_CHAT_ID or "").strip()
+    except Exception:
+        return ""
+
+
 def is_acknowledged(kind):
     with _ACK_LOCK:
         return bool(_ACK.get(kind, False))
@@ -75,15 +96,17 @@ def _ack_keyboard(kind):
     ]]}
 
 
-def send_telegram_message(text, kind=None):
-    """Gui tin nhan. Neu co kind thi kem nut xac nhan. Tra True/False."""
-    token, chat_id = _load_credentials()
-    if not token or not chat_id:
+def send_telegram_message(text, kind=None, chat_id=None):
+    """Gui tin nhan. Neu co kind thi kem nut xac nhan. chat_id=None thi
+    gui cho chat chinh. Tra True/False."""
+    token, default_chat = _load_credentials()
+    target = chat_id or default_chat
+    if not token or not target:
         print("Chua cau hinh Telegram (thieu token/chat_id), bo qua gui tin.")
         return False
     try:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = {"chat_id": chat_id, "text": text}
+        data = {"chat_id": target, "text": text}
         if kind:
             data["reply_markup"] = json.dumps(_ack_keyboard(kind))
         r = requests.post(url, data=data, timeout=10)
@@ -97,16 +120,32 @@ def send_telegram_message(text, kind=None):
         return False
 
 
-def send_telegram_photo(photo_path, caption="", kind=None):
+def send_to_second_chat(text, photo_path=None, kind=None):
+    """Gui canh bao cho nguoi thu 2 (second_chat_id, v4 - leo thang /
+    bao KHAN). Chua cau hinh second_chat_id thi tra False, khong gui.
+    Ack tu nguoi thu 2 (cung nut ack_<kind> cua cung bot) cung dung
+    canh bao nhu ack tu nguoi thu nhat, vi cung 1 co _ACK."""
+    second = get_second_chat_id()
+    if not second:
+        return False
+    ok = send_telegram_message(text, kind=kind, chat_id=second)
+    if photo_path:
+        send_telegram_photo(photo_path, caption=text, kind=kind,
+                            chat_id=second)
+    return ok
+
+
+def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None):
     """Gui anh. Tra True/False."""
-    token, chat_id = _load_credentials()
-    if not token or not chat_id:
+    token, default_chat = _load_credentials()
+    target = chat_id or default_chat
+    if not token or not target:
         return False
     if not photo_path or not os.path.exists(photo_path):
         return False
     try:
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
-        data = {"chat_id": chat_id, "caption": caption}
+        data = {"chat_id": target, "caption": caption}
         if kind:
             data["reply_markup"] = json.dumps(_ack_keyboard(kind))
         with open(photo_path, "rb") as f:
@@ -121,17 +160,18 @@ def send_telegram_photo(photo_path, caption="", kind=None):
         return False
 
 
-def send_telegram_video(video_path, caption="", kind=None):
+def send_telegram_video(video_path, caption="", kind=None, chat_id=None):
     """Gui video clip .mp4 (v3). Tra True/False. File lon qua (>50 MB)
     thi Bot API se tu choi - clip 10 giay 640x480 thuong chi vai MB."""
-    token, chat_id = _load_credentials()
-    if not token or not chat_id:
+    token, default_chat = _load_credentials()
+    target = chat_id or default_chat
+    if not token or not target:
         return False
     if not video_path or not os.path.exists(video_path):
         return False
     try:
         url = f"https://api.telegram.org/bot{token}/sendVideo"
-        data = {"chat_id": chat_id, "caption": caption,
+        data = {"chat_id": target, "caption": caption,
                 "supports_streaming": "true"}
         if kind:
             data["reply_markup"] = json.dumps(_ack_keyboard(kind))

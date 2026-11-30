@@ -54,6 +54,160 @@ FRAME_SKIP = 3
 CLIP_SECONDS = 10
 CLIP_FPS = 15
 
+# --- v4: nam lau sau te, van toc roi, vung polygon, ban dem, vung giuong ---
+# Nam yen lien tuc bao lau sau khi te thi bao KHAN (giay, 60-120, mac dinh 90).
+LONG_LYING_TIME = 90.0
+# Van toc roi: tam nguoi tut xuong nhanh hon bao nhieu px/giay trong cua
+# so 0,5 giay thi coi la "roi dot ngot" (phan biet te voi nam xuong tu tu).
+FALL_VELOCITY_THRESHOLD = 120.0
+FALL_VELOCITY_WINDOW = 0.5
+# Ban dem: mac dinh 22h-05h. Ra khoi vung ban dem bao nhanh hon (2 giay).
+NIGHT_START = 22
+NIGHT_END = 5
+NIGHT_OUT_TIME = 2.0
+# Leo thang: neu sau bao nhieu phut khong ai xac nhan thi nhan nguoi thu 2.
+ESCALATION_MINUTES = 5.0
+# --- v4.1: chong nhieu YOLO cho khong cu dong + di khoi khung hinh ---
+# Tam YOLO that lac +-30 px moi frame (nhieu), tam that di chuyen thi
+# lac theo 1 huong va o yen vi tri moi. EMA lam min tam truoc khi so
+# sanh, va chi reset dong ho khi tam da min di chuyen > nguong lien
+# tuc MOVE_CONFIRM_FRAMES lan cap nhat (nhieu 1 frame khong reset).
+# Alpha 0.05: do lech chuan cua EMA voi nhieu +-30 px chi ~5 px/truc,
+# nen tam lac qua lai gan nhu khong bao gio vuot nguong 25 px; cu dong
+# that 100 px van duoc phat hien sau ~12 frame (~1,2 giay o toc do that).
+MOVE_EMA_ALPHA = 0.05
+MOVE_CONFIRM_FRAMES = 6
+# So frame dau de EMA "am" ve tam that truoc khi chot moc tham chieu:
+# moc ma chot ngay o mau nhieu dau tien (1 goc lac cuc doan) thi EMA
+# troi ve tam that cung bi tinh la cu dong. Can ~20 frame am (EMA
+# alpha 0.05 co hang so thoi gian 20 frame): sau 30 frame EMA chi con
+# cach tam that ~6 px, duoi nguong 25 px. O toc do that (~10 frame
+# detect/giay) chi mat 3 giay am, dong ho van tinh tu frame dau.
+# Warmup 20 frame chua du: 20 mau nhieu dau tien co the lech 1 phia
+# (vi du 16/20 mau cung dau +30) lam moc lech ~18 px roi EMA troi ve
+# tam that lai vuot nguong (seed 0). Warmup 30 frame thi ca 10 seed
+# nhieu ngau nhien deu qua. Khong dung luat "chot moc som khi EMA
+# duoi kip tam tho": nhieu ngau nhien co the lap lai 1 goc 3 frame
+# lien tiep, moc se chot nham vao goc lac do.
+MOVE_WARMUP_FRAMES = 30
+# Moc tham chieu khong dung yen: no tu "troi" rat cham theo tam lam
+# min (alpha 0.005, hang so ~200 frame). Tam that dung yen + nhieu:
+# moc troi ve dung tam that that (sai so chi ~1,5 px), nen khoang cach
+# tam min - moc gan nhu khong bao gio vuot 25 px. Nguoi di chuyen that:
+# moc khong duoi kip (troi 0,5%/frame trong khi tam dich chuyen hang
+# px/frame) nen van phat hien duoc. Khi xac nhan cu dong thi chot lai
+# moc = tam lam min hien tai (xem ben duoi).
+MOVE_REF_FOLLOW_ALPHA = 0.005
+MISSING_ZONE_TIME = 10.0
+# Khong thay nguoi bao lau thi coi la "roi khoi vung" (di khoi khung
+# hinh): mac dinh 10 giay. Nguoi di khoi khung hinh cung la roi khoi
+# vung an toan, khong duoc im lang reset dong ho nhu truoc.
+
+
+def point_in_polygon(x, y, polygon):
+    """True neu diem (x, y) nam trong polygon (danh sach (x, y)).
+    Ray casting, dung ca cho toa do pixel lan toa do tuong doi 0-1."""
+    if not polygon or len(polygon) < 3:
+        return False
+    inside = False
+    n = len(polygon)
+    j = n - 1
+    for i in range(n):
+        xi, yi = polygon[i]
+        xj, yj = polygon[j]
+        if ((yi > y) != (yj > y)) and (
+                x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def normalize_polygon(polygon, frame_w, frame_h):
+    """Polygon luu trong config dang toa do tuong doi 0-1 -> pixel.
+    Tra [] neu polygon khong hop le (< 3 diem)."""
+    if not polygon:
+        return []
+    pts = []
+    try:
+        for p in polygon:
+            px, py = float(p[0]), float(p[1])
+            pts.append((px * frame_w, py * frame_h))
+    except Exception:
+        return []
+    return pts if len(pts) >= 3 else []
+
+
+def is_inside_safe(cx, cy, frame_w, frame_h, zone=SAFE_ZONE, polygon=None):
+    """Trong vung an toan? Co polygon (>=3 diem tuong doi) thi dung
+    polygon, khong thi dung hinh chu nhat cu (tuong thich v3)."""
+    pts = normalize_polygon(polygon, frame_w, frame_h)
+    if pts:
+        return point_in_polygon(cx, cy, pts)
+    return is_inside_zone(cx, cy, frame_w, frame_h, zone)
+
+
+def parse_bed_zone(bed_zone):
+    """Phan tich vung giuong tu config.
+    - [] / None -> None (khong co vung giuong).
+    - [x1, y1, x2, y2] (4 so) -> ("rect", (x1, y1, x2, y2)) toa do tuong doi.
+    - [[x, y], ...] (>= 3 diem) -> ("polygon", [(x, y), ...]) toa do tuong doi.
+    Tra None neu khong hieu dinh dang."""
+    if not bed_zone:
+        return None
+    try:
+        if len(bed_zone) == 4 and all(
+                isinstance(v, (int, float)) for v in bed_zone):
+            return ("rect", tuple(float(v) for v in bed_zone))
+        pts = [(float(p[0]), float(p[1])) for p in bed_zone]
+        if len(pts) >= 3:
+            return ("polygon", pts)
+    except Exception:
+        pass
+    return None
+
+
+def is_inside_bed(cx, cy, frame_w, frame_h, bed_zone=None):
+    """True neu tam nguoi nam trong vung giuong (nam tren giuong la
+    binh thuong, khong bao te nga). Khong co vung giuong -> False."""
+    parsed = parse_bed_zone(bed_zone)
+    if parsed is None:
+        return False
+    kind, data = parsed
+    if kind == "rect":
+        return is_inside_zone(cx, cy, frame_w, frame_h, data)
+    return point_in_polygon(cx, cy, normalize_polygon(data, frame_w, frame_h))
+
+
+def is_night_time(now, night_start=NIGHT_START, night_end=NIGHT_END):
+    """True neu gio hien tai nam trong khung gio dem (xu ly qua nua dem,
+    vi du 22h-05h). now la timestamp (time.time())."""
+    try:
+        hour = time.localtime(now).tm_hour
+    except Exception:
+        return False
+    start = int(night_start)
+    end = int(night_end)
+    if start == end:
+        return False
+    if start > end:  # qua nua dem, vd 22 -> 5
+        return hour >= start or hour < end
+    return start <= hour < end
+
+
+def enhance_dark_frame(frame):
+    """Tang sang frame toi (che do ban dem) bang CLAHE tren kenh L.
+    Khong co OpenCV / loi thi tra lai frame goc, khong bao gio crash.
+    Chi dung cho detect, khong thay doi anh goc luu tru."""
+    try:
+        import cv2
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        lab = cv2.merge((clahe.apply(l), a, b))
+        return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    except Exception:
+        return frame
+
 
 def box_aspect(x1, y1, x2, y2):
     """Ti le rong/cao cua hop. Nguoi dung: cao > rong. Nguoi nam: rong > cao."""
@@ -160,7 +314,12 @@ class DetectorState:
                  inactivity_time=INACTIVITY_TIME,
                  move_threshold=MOVE_THRESHOLD,
                  vote_window=FALL_VOTE_WINDOW, vote_needed=FALL_VOTE_NEEDED,
-                 missed_grace=TRACK_MISSED_GRACE):
+                 missed_grace=TRACK_MISSED_GRACE,
+                 long_lying_time=LONG_LYING_TIME, bed_zone=None,
+                 safe_polygon=None, night_start=NIGHT_START,
+                 night_end=NIGHT_END, night_out_time=NIGHT_OUT_TIME,
+                 velocity_threshold=FALL_VELOCITY_THRESHOLD,
+                 safe_zone=SAFE_ZONE, missing_zone_time=MISSING_ZONE_TIME):
         self.fall_time = fall_time
         self.out_time = out_time
         self.inactivity_time = inactivity_time
@@ -168,6 +327,28 @@ class DetectorState:
         self.vote_window = vote_window
         self.vote_needed = vote_needed
         self.missed_grace = missed_grace
+        self.missing_zone_time = missing_zone_time
+        # --- v4.1: tam lam min (EMA) + xac nhan cu dong nhieu lan ---
+        self._smooth_center = None   # tam sau EMA (float)
+        self._move_ref = None        # tam lam min luc cu dong lan cuoi
+        self._move_streak = 0        # so lan lien tiep tam min vuot nguong
+        self._move_warmup = 0        # so frame EMA da am (chua chot moc)
+        # --- v4.1: theo doi nguoi bien mat khoi khung hinh ---
+        self._missing_since = None   # thoi diem bat dau khong thay nguoi
+        self._last_seen_outside = False  # lan thay cuoi: nguoi o ngoai vung?
+        self._last_seen_time = None
+        self._ever_seen = False      # da tung thay nguoi lan nao chua
+        # --- v4 ---
+        self.long_lying_time = long_lying_time
+        self.bed_zone = bed_zone
+        self.safe_zone = tuple(safe_zone) if safe_zone else SAFE_ZONE
+        self.safe_polygon = safe_polygon
+        self.night_start = night_start
+        self.night_end = night_end
+        self.night_out_time = night_out_time
+        self.velocity_threshold = velocity_threshold
+        self._centre_history = deque(maxlen=64)  # (now, cy) de tinh van toc roi
+        self._urgent_sent = False
         self.lying_start = None
         self.outside_start = None
         self.last_center = None
@@ -176,6 +357,30 @@ class DetectorState:
         self._missed = 0
         self.track_id = 0
 
+    def mark_urgent_sent(self):
+        """Danh dau da gui bao KHAN cho su kien te nga hien tai (chi gui
+        1 lan / su kien). Tu reset khi nguoi dung day / su kien ket thuc."""
+        self._urgent_sent = True
+
+    def _fall_velocity(self, now, cy):
+        """Van toc roi (px/giay, duong = tam tut xuong) trong cua so
+        FALL_VELOCITY_WINDOW giay. Tra 0.0 neu chua du du lieu."""
+        if len(self._centre_history) < 2:
+            return 0.0
+        target = now - FALL_VELOCITY_WINDOW
+        old = None
+        for t, y in self._centre_history:
+            if t <= target:
+                old = (t, y)
+            else:
+                break
+        if old is None:
+            old = self._centre_history[0]
+        dt = now - old[0]
+        if dt < 0.3:
+            return 0.0
+        return (cy - old[1]) / dt
+
     def reset(self):
         self.lying_start = None
         self.outside_start = None
@@ -183,6 +388,17 @@ class DetectorState:
         self.last_move_time = None
         self._lying_votes.clear()
         self._missed = 0
+        self._centre_history.clear()
+        self._urgent_sent = False
+        # v4.1
+        self._smooth_center = None
+        self._move_ref = None
+        self._move_streak = 0
+        self._move_warmup = 0
+        self._missing_since = None
+        self._last_seen_outside = False
+        self._last_seen_time = None
+        self._ever_seen = False
 
     def _no_person_state(self):
         return {
@@ -192,25 +408,113 @@ class DetectorState:
             "fall_score": 0.0, "smoothed_lying": False,
             "valid_box": False, "track_id": self.track_id,
             "missed_frames": self._missed,
+            # v4
+            "in_bed": False, "is_night": False,
+            "out_time_effective": self.out_time,
+            "fall_velocity": 0.0, "fast_fall": False,
+            "long_lying": False, "long_lying_seconds": 0.0,
+            "urgent_due": False,
+            # v4.1: nguoi bien mat khoi khung hinh
+            "missing_seconds": 0.0, "person_missing": False,
+            "missing_outside": False, "missing_status": "",
         }
+
+    def _missing_state(self, now, outside_seconds, inactive_seconds,
+                       fall_seconds, is_night, out_time_eff):
+        """Trang thai khi khong thay nguoi (box None): giu dong ho vung
+        (neu dang o ngoai) hoac bat dau tinh roi vung (neu bien mat lau),
+        khong reset im lang nhu v3/v4."""
+        missing_seconds = (
+            now - self._missing_since if self._missing_since is not None
+            else 0.0)
+        outside = bool(
+            self.outside_start is not None
+            and outside_seconds >= out_time_eff)
+        st = self._no_person_state()
+        st.update({
+            "fall_seconds": fall_seconds,
+            "outside_seconds": outside_seconds,
+            "outside": outside,
+            "inactive_seconds": inactive_seconds,
+            "is_night": is_night,
+            "out_time_effective": out_time_eff,
+            "missing_seconds": missing_seconds,
+            "person_missing": missing_seconds > 0,
+            "missing_outside": bool(self._last_seen_outside),
+            "missing_status": (
+                "KHONG THAY NGUOI" if missing_seconds >= 2.0 else ""),
+        })
+        return st
 
     def update(self, box, frame_w, frame_h, now, pose_lying=None):
         if box is None:
             self._missed += 1
+            if self._missing_since is None:
+                self._missing_since = now
+            missing_seconds = now - self._missing_since
+            is_night = is_night_time(now, self.night_start, self.night_end)
+            out_time_eff = self.night_out_time if is_night else self.out_time
+            # v4.1: nguoi dang trong vung ma bien mat khoi khung hinh
+            # qua MISSING_ZONE_TIME giay thi coi la da roi khoi vung
+            # (di ra khoi phong). Chi ap dung khi da tung thay nguoi -
+            # phong trong tu dau thi khong bao.
+            if (self._ever_seen and not self._last_seen_outside
+                    and self.outside_start is None
+                    and missing_seconds >= self.missing_zone_time):
+                self.outside_start = self._missing_since
+            outside_seconds = (
+                now - self.outside_start
+                if self.outside_start is not None else 0.0)
+            # v4.1 (sua loi falsy-zero): last_move_time == 0.0 van la
+            # gia tri hop le, phai dung `is not None`.
+            inactive_seconds = (
+                now - self.last_move_time
+                if self.last_move_time is not None else 0.0)
+            fall_seconds = (
+                now - self.lying_start
+                if self.lying_start is not None else 0.0)
             if self._missed > self.missed_grace:
+                if (self._ever_seen and
+                        (self._last_seen_outside
+                         or missing_seconds >= self.missing_zone_time)):
+                    # "Che do ma" (ghost): nguoi da roi vung roi bien
+                    # mat, hoac bien mat lau. GIU dong ho vung (de bao
+                    # roi vung), chi xoa dong ho te nga / khong cu dong
+                    # (khong thay nguoi thi khong ket luan 2 cai do).
+                    # Khong tang track_id moi frame - chi 1 su kien.
+                    self.lying_start = None
+                    self.last_move_time = None
+                    self._lying_votes.clear()
+                    self._centre_history.clear()
+                    self._urgent_sent = False
+                    self._smooth_center = None
+                    self._move_ref = None
+                    self._move_streak = 0
+                    self._move_warmup = 0
+                    self.last_center = None
+                    return self._missing_state(
+                        now, outside_seconds, 0.0, 0.0,
+                        is_night, out_time_eff)
+                # Het grace ma chua du dieu kien bao roi vung: reset
+                # nhu cu, NHUNG giu lai "dong ho bien mat" de lan sau
+                # van tinh duoc du 10 giay bien mat (khong mat dau).
+                saved_missing = self._missing_since
+                saved_ever = self._ever_seen
+                saved_outside_flag = self._last_seen_outside
                 self.reset()
                 self.track_id += 1
-                return self._no_person_state()
+                self._missing_since = saved_missing
+                self._ever_seen = saved_ever
+                self._last_seen_outside = saved_outside_flag
+                return self._missing_state(
+                    now, 0.0, 0.0, 0.0, is_night, out_time_eff)
             # Trong thoi gian grace: giu nguyen dong ho, chi bao mat dau.
-            st = self._no_person_state()
-            st["fall_seconds"] = (
-                now - self.lying_start if self.lying_start is not None else 0.0)
-            st["outside_seconds"] = (
-                now - self.outside_start if self.outside_start is not None else 0.0)
-            st["inactive_seconds"] = (
-                now - self.last_move_time if self.last_move_time else 0.0)
-            return st
+            return self._missing_state(
+                now, outside_seconds, inactive_seconds, fall_seconds,
+                is_night, out_time_eff)
         self._missed = 0
+        self._missing_since = None
+        self._ever_seen = True
 
         x1, y1, x2, y2 = box
         valid = is_valid_person_box(x1, y1, x2, y2)
@@ -225,15 +529,65 @@ class DetectorState:
             self.track_id += 1
             self.last_center = (cx, cy)
             self.last_move_time = now
+            self._smooth_center = (float(cx), float(cy))
+            self._move_ref = None  # am lai EMA roi moi chot moc (v4.1)
+            self._move_streak = 0
+            self._move_warmup = 1
 
-        if self.last_center is None:
-            self.last_center = (cx, cy)
-            self.last_move_time = now
-        elif distance((cx, cy), self.last_center) > self.move_threshold:
-            self.last_center = (cx, cy)
-            self.last_move_time = now
+        # --- v4.1: chong nhieu YOLO cho khong cu dong ---
+        # Lam min tam bang EMA (alpha 0.1): nhieu +-30 px qua lai se
+        # trung binh ve gan tam that (do lech EMA chi ~5 px), khong
+        # reset dong ho. Chi khi tam DA LAM MIN di chuyen > nguong
+        # lien tuc MOVE_CONFIRM_FRAMES lan cap nhat moi tinh la cu
+        # dong that. Cu dong that 100 px: EMA tien toi vi tri moi sau
+        # ~6 frame, xac nhan sau them 6 frame (~1,2 giay o toc do that).
+        # Khong dung duong tat "nhay 1 frame > 75 px reset ngay": tam
+        # tho lac xen ke +-30 px cung nhay toi 85 px giua 2 frame lien
+        # tiep, duong tat do se bao nham. Moc tham chieu chi chot SAU
+        # 20 frame am EMA va sau do
+        # van troi rat cham theo tam lam min de luon o dung tam that.
+        raw = (float(cx), float(cy))
+        if self._smooth_center is None:
+            self._smooth_center = raw
+            self._move_ref = None
+            if self.last_move_time is None:
+                self.last_move_time = now
+            self._move_streak = 0
+            self._move_warmup = 1
+        else:
+            a = MOVE_EMA_ALPHA
+            self._smooth_center = (
+                self._smooth_center[0] + a * (raw[0] - self._smooth_center[0]),
+                self._smooth_center[1] + a * (raw[1] - self._smooth_center[1]))
+            if self._move_ref is None:
+                # Dang am EMA: chua chot moc thi chua ket luan cu dong.
+                self._move_warmup += 1
+                if self._move_warmup >= MOVE_WARMUP_FRAMES:
+                    self._move_ref = self._smooth_center
+            else:
+                # v4.1: moc troi rat cham theo tam lam min (xem hang so
+                # MOVE_REF_FOLLOW_ALPHA) de moc luon o dung tam that.
+                r = MOVE_REF_FOLLOW_ALPHA
+                self._move_ref = (
+                    self._move_ref[0] + r * (self._smooth_center[0] - self._move_ref[0]),
+                    self._move_ref[1] + r * (self._smooth_center[1] - self._move_ref[1]))
+                if distance(self._smooth_center, self._move_ref) > self.move_threshold:
+                    self._move_streak += 1
+                    if self._move_streak >= MOVE_CONFIRM_FRAMES:
+                        self.last_move_time = now
+                        self._move_ref = self._smooth_center
+                        self._move_streak = 0
+                else:
+                    self._move_streak = 0
+        self.last_center = (cx, cy)
 
-        inactive_seconds = now - self.last_move_time if self.last_move_time else 0.0
+        # v4.1 (sua loi falsy-zero): xem ghi chu o nhanh box None.
+        inactive_seconds = (
+            now - self.last_move_time
+            if self.last_move_time is not None else 0.0)
+
+        # --- v4: lich su tam de tinh van toc roi ---
+        self._centre_history.append((now, cy))
 
         if not valid:
             # Hop khong du tin: khong cap nhat dong ho te nga / vung.
@@ -246,12 +600,37 @@ class DetectorState:
                 "fall_score": 0.0, "smoothed_lying": False,
                 "valid_box": False, "track_id": self.track_id,
                 "missed_frames": 0,
+                "in_bed": False,
+                "is_night": is_night_time(now, self.night_start, self.night_end),
+                "out_time_effective": self.out_time,
+                "fall_velocity": 0.0, "fast_fall": False,
+                "long_lying": False, "long_lying_seconds": 0.0,
+                "urgent_due": False,
+                "missing_seconds": 0.0, "person_missing": False,
+                "missing_outside": False, "missing_status": "",
             }
 
-        # --- Te nga v3: box + tu the, loc phieu ---
+        # --- v4: vung giuong + ban dem ---
+        in_bed = is_inside_bed(cx, cy, frame_w, frame_h, self.bed_zone)
+        is_night = is_night_time(now, self.night_start, self.night_end)
+        out_time_eff = self.night_out_time if is_night else self.out_time
+        velocity = self._fall_velocity(now, cy)
+        fast_fall = velocity > self.velocity_threshold
+
+        # --- Te nga v3+v4: box + tu the, loc phieu; v4 them van toc roi ---
+        # Ung vien neu: (box nam + tu the nam) theo v3, hoac box-only
+        # khi khong co pose, hoac roi dot ngot (van toc lon) + box/tu the nam.
+        # Khi chua du du lieu van toc (2 diem < 0,3 giay) thi van toc = 0
+        # nen logic v3 van la fallback nhu cu.
         box_lying = is_lying(x1, y1, x2, y2)
         score = fall_score(box_lying, pose_lying, pose_lying is not None)
         candidate = score >= 1.0
+        if fast_fall and (box_lying or pose_lying is True):
+            candidate = True
+        if in_bed:
+            # Nam tren giuong la binh thuong -> khong tinh la te nga.
+            candidate = False
+            score = 0.0
         self._lying_votes.append(candidate)
         votes = list(self._lying_votes)
         if len(votes) < self.vote_needed:
@@ -264,9 +643,19 @@ class DetectorState:
                 self.lying_start = now
         else:
             self.lying_start = None
+            self._urgent_sent = False  # het su kien te nga -> reset bao KHAN
         fall_seconds = now - self.lying_start if self.lying_start is not None else 0.0
+        is_fall = smoothed and fall_seconds >= self.fall_time
+        # --- v4: nam lau sau te = bao KHAN (1 lan / su kien) ---
+        long_lying = bool(is_fall and fall_seconds >= self.long_lying_time)
+        urgent_due = bool(long_lying and not self._urgent_sent)
 
-        inside = is_inside_zone(cx, cy, frame_w, frame_h)
+        inside = is_inside_safe(cx, cy, frame_w, frame_h,
+                                zone=self.safe_zone, polygon=self.safe_polygon)
+        # v4.1: nho lan thay cuoi (trong / ngoai vung) de xu ly khi
+        # nguoi bien mat khoi khung hinh o nhanh box None.
+        self._last_seen_outside = not inside
+        self._last_seen_time = now
         if not inside:
             if self.outside_start is None:
                 self.outside_start = now
@@ -276,8 +665,8 @@ class DetectorState:
 
         return {
             "person_found": True,
-            "lying": smoothed and fall_seconds >= self.fall_time,
-            "outside": (not inside) and outside_seconds >= self.out_time,
+            "lying": is_fall,
+            "outside": (not inside) and outside_seconds >= out_time_eff,
             "inactive": inactive_seconds >= self.inactivity_time,
             "inactive_seconds": inactive_seconds,
             "fall_seconds": fall_seconds,
@@ -287,6 +676,18 @@ class DetectorState:
             "valid_box": True,
             "track_id": self.track_id,
             "missed_frames": 0,
+            # v4
+            "in_bed": in_bed,
+            "is_night": is_night,
+            "out_time_effective": out_time_eff,
+            "fall_velocity": velocity,
+            "fast_fall": fast_fall,
+            "long_lying": long_lying,
+            "long_lying_seconds": fall_seconds if long_lying else 0.0,
+            "urgent_due": urgent_due,
+            # v4.1
+            "missing_seconds": 0.0, "person_missing": False,
+            "missing_outside": False, "missing_status": "",
         }
 
 
@@ -308,7 +709,8 @@ class AlertManager:
     def __init__(self, repeat=ALERT_REPEAT, interval=ALERT_INTERVAL,
                  cooldown=ALERT_COOLDOWN, sender=None, ack_check=None,
                  saver=None, beeper=None, clock=None, sleeper=None,
-                 async_repeat=True, alerts_dir="alerts"):
+                 async_repeat=True, alerts_dir="alerts",
+                 escalation_sender=None, escalation_minutes=ESCALATION_MINUTES):
         self.repeat = repeat
         self.interval = interval
         self.cooldown = cooldown
@@ -320,10 +722,20 @@ class AlertManager:
         self.sleeper = sleeper or time.sleep
         self.async_repeat = async_repeat
         self.alerts_dir = alerts_dir
-        self.last_alert = {"fall": 0.0, "zone": 0.0, "inactive": 0.0}
-        self._ack = {"fall": False, "zone": False, "inactive": False}
+        self.last_alert = {"fall": 0.0, "zone": 0.0, "inactive": 0.0,
+                           "urgent": 0.0, "cry": 0.0}
+        self._ack = {"fall": False, "zone": False, "inactive": False,
+                     "urgent": False, "cry": False}
         self._lock = threading.Lock()
         os.makedirs(alerts_dir, exist_ok=True)
+        # --- v4: leo thang 2 nguoi ---
+        # escalation_sender(text, photo_path, kind): gui cho nguoi thu 2
+        # (second_chat_id). Chi gui 1 lan / su kien, khi het
+        # escalation_minutes ma chua ai xac nhan (ack).
+        self.escalation_sender = escalation_sender
+        self.escalation_minutes = escalation_minutes
+        self._alert_started = {}   # kind -> thoi diem bat dau dot canh bao
+        self._escalated = {}       # kind -> da leo thang cho su kien nay chua
 
     # --- ack (dung chung khi khong co telegram_alert) ---
     def is_acknowledged(self, kind):
@@ -339,6 +751,37 @@ class AlertManager:
     def clear_ack(self, kind):
         with self._lock:
             self._ack[kind] = False
+        # Su kien moi bat dau -> cho phep leo thang lai tu dau.
+        self._escalated[kind] = False
+
+    # --- v4: leo thang cho nguoi thu 2 ---
+    def escalation_due(self, kind, now=None):
+        """True neu da het escalation_minutes ke tu khi bat dau dot canh
+        bao ma chua ai xac nhan va chua leo thang lan nao cho su kien nay.
+        Ham thuan tuy, khong gui gi - dung cho test va UI."""
+        if self.escalation_sender is None:
+            return False
+        if self.is_acknowledged(kind):
+            return False
+        started = self._alert_started.get(kind)
+        if started is None:
+            return False
+        if self._escalated.get(kind):
+            return False
+        now = self.clock() if now is None else now
+        return (now - started) >= self.escalation_minutes * 60.0
+
+    def check_escalation(self, kind, text, photo_path=None):
+        """Neu den luc leo thang thi gui cho nguoi thu 2 (1 lan) va
+        tra True. Chua den luc / da ack / da leo thang -> False."""
+        if not self.escalation_due(kind):
+            return False
+        self._escalated[kind] = True
+        try:
+            self.escalation_sender(text, photo_path, kind)
+        except Exception:
+            pass
+        return True
 
     # --- trigger ---
     def trigger(self, kind, text, frame=None):
@@ -350,6 +793,8 @@ class AlertManager:
         if now - self.last_alert.get(kind, 0.0) < self.cooldown:
             return False
         self.last_alert[kind] = now
+        self._alert_started[kind] = now
+        self._escalated[kind] = False
 
         photo_path = None
         if frame is not None:

@@ -1,6 +1,7 @@
 # Camera AI — Giám sát trẻ em và người già (bản Windows cho gia đình)
 
-**Bản v3** — xem `TEST_REPORT_v3.md` để biết những gì đã đổi và đã test.
+**Bản v4** — xem `TEST_REPORT_v4.md` để biết những gì đã đổi và đã test.
+(v3: `TEST_REPORT_v3.md`.)
 
 Phần mềm chạy trên laptop Windows, dùng camera (webcam hoặc camera USB) để
 trông trẻ em và người già trong nhà. Video được xử lý **ngay trên máy**,
@@ -26,6 +27,23 @@ Mỗi cảnh báo:
 - Nếu tình trạng nguy hiểm vẫn tiếp tục, **cứ 5 phút gửi tiếp 1 đợt 3 lần**.
 - Mỗi tin Telegram có nút **“✅ Đã nhận - Dừng cảnh báo”**. Người nhận bấm nút
   này thì app dừng gửi loại cảnh báo đó, tới khi có nguy hiểm mới thì báo lại.
+
+## Tính năng mới v4 (xem RESEARCH.md §8–§10)
+
+| Tính năng | Cách hoạt động |
+|---|---|
+| **Nằm lâu sau té = báo KHẨN** | Té ngã rồi nằm yên liên tục 90 giây (chỉnh được `long_lying_time`, 60–120 giây) → gửi 1 tin **🚨 KHẨN** riêng (3 lần như cảnh báo thường) + gửi ngay cho **người thứ 2** nếu có `second_chat_id`. Chỉ gửi 1 lần / 1 lần té; người đứng dậy thì reset |
+| **Tiếng khóc / kêu cứu (YAMNet)** | Tùy chọn, **mặc định TẮT**. Bật ô “Bật phát hiện tiếng khóc / kêu cứu” trong app → mic laptop đọc 16 kHz, YAMNet (Apache-2.0, chạy CPU) chấm điểm khóc (lớp 19+20) / kêu cứu (lớp 6, 9, 10, 11, 22), ngưỡng ~0,08, cần kéo dài 2,5 giây mới báo, cooldown 60 giây, có nút ack như cảnh báo khác. Âm thanh chỉ phân loại trên máy, **không ghi file, không gửi đi**. Thiếu `tensorflow-hub`/`sounddevice`/mic thì app vẫn chạy, chỉ báo “Âm thanh: tắt” |
+| **Vùng an toàn polygon + ban đêm** | Bấm nút “Vẽ polygon” rồi bấm từng điểm trên video theo mép cũi/giường/cửa, bấm “Xong polygon” để lưu (vẫn vẽ chữ nhật như v3 nếu muốn). **Ban đêm** (mặc định 22h–05h, chỉnh được `night_start`/`night_end`): ra khỏi vùng chỉ cần 2 giây (`night_out_time`) là báo, và app tự tăng sáng frame tối bằng CLAHE trước khi detect |
+| **Leo thang 2 người Telegram** | Nhập thêm **Chat ID người 2** trong app (hoặc `SECOND_CHAT_ID` trong `telegram_config.py`). Nếu sau 5 phút (`escalation_minutes`) không ai bấm “Đã nhận” thì app gửi lại cảnh báo đó cho người 2 **1 lần**, kèm dòng “đã 5 phút mà chưa ai xác nhận”. Ack từ người nào cũng dừng cảnh báo (cùng 1 bot, cùng nút `ack_<kind>`) |
+| **Vận tốc rơi + vùng giường** | Tâm người tụt nhanh > 120 px/giây trong 0,5 giây rồi nằm yên = té thật (phân biệt với nằm xuống từ từ). Vẽ **vùng giường** (nút “Vẽ vùng giường”, kéo chuột): người nằm **trong vùng giường** thì **không báo té ngã**, chỉ theo dõi không cử động — giảm báo nhầm khi ngủ trưa / nằm xem TV |
+
+Cài YAMNet (chỉ khi muốn bật âm thanh):
+```cmd
+pip install tensorflow-hub sounddevice
+```
+Lần đầu chạy, model YAMNet tải về từ TensorFlow Hub (cần mạng). Không cài
+2 thư viện này thì app vẫn chạy bình thường, âm thanh tắt.
 
 Hiệu năng (v3): YOLO chỉ chạy **mỗi 3 frame** (chỉnh được trong Cài đặt),
 giữ lại hộp ở frame giữa; camera + YOLO chạy ở thread riêng nên giao diện
@@ -114,10 +132,18 @@ Bấm vào cửa sổ camera rồi bấm phím `q` để thoát.
 | Test | Cách làm | Kết quả đúng |
 |---|---|---|
 | Té ngã | Nằm xuống sàn, giữ 3 giây | Màn hình đỏ “TE NGA!”, kêu bíp, Telegram nhận 3 tin kèm ảnh + clip video 10 giây |
+| Nằm lâu sau té (v4) | Nằm yên 90 giây sau khi té | Nhận thêm 1 tin **🚨 KHẨN** riêng; nếu có người 2 thì người 2 cũng nhận ngay |
+| Nằm trên giường (v4) | Vẽ vùng giường quanh giường, rồi nằm lên giường | **Không** báo té ngã (chỉ theo dõi không cử động) |
+| Vẽ polygon (v4) | Bấm “Vẽ polygon”, bấm 4 điểm quanh cũi, bấm “Xong polygon” | Vùng xanh đổi thành polygon, lưu lại khi mở app lần sau |
+| Ban đêm (v4) | Đổi giờ máy sang 23h, bước ra khỏi vùng | Báo sau ~2 giây thay vì 5 giây, màn hình có chữ “BAN DEM” |
+| Leo thang (v4) | Nhập Chat ID người 2, gây cảnh báo, **không** bấm “Đã nhận” | Sau 5 phút người 2 nhận được tin leo thang 1 lần |
+| Tiếng khóc (v4, tùy chọn) | Bật âm thanh, cho trẻ khóc / hét to liên tục vài giây | Nhận cảnh báo “tiếng khóc / kêu cứu” (cần cài tensorflow-hub + sounddevice trước) |
 | Cúi nhặt đồ (chống báo nhầm) | Cúi xuống nhặt đồ rồi đứng lên ngay | Không báo té ngã (tư thế vẫn đứng, phiếu chưa đủ) |
 | Ra khỏi vùng | Bước ra khỏi khung xanh, giữ 5 giây | “ROI VUNG AN TOAN!” |
+| Ra khỏi khung hình (v4.1) | Đang ở trong vùng rồi bước ra khỏi khung hình camera (đi ra khỏi phòng), giữ 10 giây | Sau 10 giây không thấy người: “KHONG THAY NGUOI - ROI VUNG!” + Telegram |
 | Vẽ vùng mới | Kéo chuột thành hình chữ nhật trên video | Vùng xanh đổi theo hình vừa vẽ, lưu lại khi mở app lần sau |
 | Không cử động | Ngồi im hoàn toàn 30 giây | “KHONG CU DONG LAU!” |
+| Không cử động — chế độ test (v4.1) | **Bật “Chế độ test” trong Cài đặt, bấm Lưu, bấm Bắt đầu**, ngồi im 30 giây | Đồng hồ dưới video chạy “Không cử động: …s / 30s”, đủ 30 giây thì báo. **Nhớ tắt chế độ test khi dùng thật** (mặc định thật là 300 giây = 5 phút) |
 | Nút xác nhận | Bấm nút “✅ Đã nhận” dưới tin Telegram | Bot trả lời đã xác nhận, app dừng gửi đợt đó |
 | Lặp lại 5 phút | Vẫn nằm im sau 5 phút | Nhận tiếp 1 đợt 3 tin |
 | Lịch sử | Mở app, xem bảng Lịch sử | Có dòng cảnh báo vừa xảy ra, bấm “Mở thư mục alerts” thấy cả ảnh + video |
@@ -125,6 +151,26 @@ Bấm vào cửa sổ camera rồi bấm phím `q` để thoát.
 
 Lưu ý: người đang ngủ cũng bị tính là “không cử động”, nên chỉ bật tính
 năng này ở phòng khách ban ngày, không bật ở phòng ngủ ban đêm.
+
+**v4.1 — sửa 2 lỗi người dùng báo ngày 2026-12-01:** “không cử động” và
+“ra khỏi vùng an toàn” không hoạt động. Nguyên nhân và cách sửa:
+- Tam YOLO thật lac +-30 px mỗi frame, code cũ reset đồng hồ không cử
+  động chỉ vì 1 frame lac quá 25 px → không bao giờ đủ 30 giây. Nay tam
+  được làm mịn bằng EMA (alpha 0.05, làm ấm 30 frame, mốc trôi chậm) và
+  chỉ reset khi tam đã làm mịn dịch chuyển quá 25 px liên tục 6 lần cập
+  nhật. Ngồi im (kể cả khi khung YOLO rung) vẫn báo sau 30 giây; đổi chỗ
+  thật (nhảy 100 px và ở yên) thì reset sau ~1,2 giây.
+- Người đi khỏi khung hình (không còn hộp người) thì code cũ reset đồng
+  hồ vùng sau 15 frame và im luôn. Nay: đang ở ngoài vùng mà biến mất
+  thì giữ đồng hồ vùng và vẫn báo; đang trong vùng mà biến mất quá 10
+  giây thì coi là đã rời khỏi phòng và báo “KHONG THAY NGUOI - ROI VUNG!”.
+  Phòng trống từ đầu thì không báo nhầm.
+- Mặc định thật vẫn là không cử động 300 giây (5 phút) nên test 1–2 phút
+  sẽ thấy “không có gì xảy ra”. Bật **Chế độ test** trong app để rút về
+  30 giây / 5 giây, và nhìn đồng hồ đếm ngược ngay dưới video
+  (“Không cử động: …s / 30s • Ngoài vùng: …s / 5s”) để biết tính năng
+  đang chạy. Xem `TEST_REPORT_v4.md` mục “v4.1” để biết số liệu tái hiện
+  trước/sau.
 
 ## Đóng gói thành file .exe để bán / gửi cho khách
 
@@ -138,19 +184,21 @@ File `.exe` nằm trong `dist/`.
 ## Cấu trúc project
 
 ```
-app.py                    App Windows v3 (Tkinter, Canvas 640x480, thread rieng, Pose, clip video, lich su, ban quyen)
-main.py                   Ban headless v3, khong giao dien (frame_skip, clip video, lich su)
-camera_ai_core.py         Logic chung: phat hien + gui canh bao 3 lan / 5 phut + Pose + lich su + clip
-telegram_alert.py         Gui Telegram + nut xac nhan (ack) + polling getUpdates + gui video
+app.py                    App Windows v4 (Tkinter, Canvas 640x480, thread rieng, Pose, clip video, lich su, ban quyen, bao KHAN, polygon, ban dem, am thanh)
+main.py                   Ban headless v4, khong giao dien (frame_skip, clip video, lich su, bao KHAN, leo thang, polygon, ban dem)
+camera_ai_core.py         Logic chung: phat hien + gui canh bao 3 lan / 5 phut + Pose + lich su + clip + nam lau/KHAN + van toc roi + polygon + ban dem + vung giuong + leo thang
+telegram_alert.py         Gui Telegram + nut xac nhan (ack) + polling getUpdates + gui video + gui nguoi thu 2 (second_chat_id)
+audio_alert.py            Phat hien tieng khoc / keu cuu bang YAMNet - TUY CHON, tat mac dinh, thieu model/mic van chay (v4)
 license.py                Dung thu 7 ngay + kiem tra ma ban quyen (demo)
-telegram_config.example.py Mau cau hinh Telegram (chi placeholder)
-config.example.json       Mau config.json cho app.py (gom ca khoa moi v3)
-requirements.txt          Thu vien Python (them mediapipe)
+telegram_config.example.py Mau cau hinh Telegram (chi placeholder, them SECOND_CHAT_ID v4)
+config.example.json       Mau config.json cho app.py (gom ca khoa moi v3 + v4)
+requirements.txt          Thu vien Python (them mediapipe; YAMNet tuy chon, dang comment)
 BUILD_WINDOWS.md          Huong dan dong goi .exe va ban hang
 DISCLAIMER.md             Mien tru trach nhiem / bao mat
 TEST_REPORT.md            Ket qua test headless ban v2
 TEST_REPORT_v3.md         Ket qua test headless ban v3
-tests/test_core.py         Test logic khong can webcam (36 test)
+TEST_REPORT_v4.md         Ket qua test headless ban v4
+tests/test_core.py         Test logic khong can webcam (60 test)
 ```
 
 ## Bản quyền / bán hàng

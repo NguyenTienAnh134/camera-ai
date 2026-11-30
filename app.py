@@ -1,23 +1,17 @@
-# app.py — Camera AI v3 (Windows, Tkinter)
+# app.py — Camera AI v4 (Windows, Tkinter)
 # Giam sat tre em va nguoi gia: te nga + ra khoi vung an toan + khong cu dong.
 #
-# v3 cai tien so voi v2 (da len GitHub commit daaa62e):
-# 1. Chinh xac: MediaPipe Pose lam tin hieu thu 2 cho te nga (goc than
-#    vai-hong) + loc phieu 5 frame + theo doi nguoi (tracking, giu dong ho
-#    khi mat dau <=15 frame). Khong co MediaPipe thi tu dong ve box-only.
-# 2. Hieu nang: YOLO chi chay moi 3 frame (frame_skip, chinh duoc), giu
-#    lai hop o frame giua; vong doc camera + YOLO chay o thread rieng,
-#    giao dien chi ve anh -> khong giat tren laptop i5-6440HQ.
-# 3. Tinh nang moi: quay clip video 10 giay khi co canh bao (alerts/*.mp4),
-#    lich su canh bao (alerts/history.json + bang lich su trong app),
-#    ve vung an toan bang cach keo chuot ngay tren video, bat/tat am bao,
-#    nut "Test canh bao".
-# 4. Giao dien: cua so doi kich thuoc duoc, video tu co gian theo cua so,
-#    chuyen sang/toi, tieng Viet, hien FPS.
-# 5. Thuong mai: dung thu 7 ngay tu lan chay dau (luu trong config.json),
-#    nhap ma ban quyen (dang CAMERA-AI-...) de mo khoa - xem license.py.
-# 6. An toan: mat ket noi camera thi tu mo lai, khong crash; loi ghi vao
-#    app.log; khong bao gio ghi token Telegram vao log.
+# v4 cai tien so voi v3 (xem RESEARCH.md muc 8-10, TEST_REPORT_v4.md):
+# 1. Nam lau sau te = bao KHAN rieng (mac dinh 90 giay), gui ca nguoi thu 2.
+# 2. Phat hien tieng khoc / keu cuu bang YAMNet (tuy chon, tat mac dinh,
+#    thieu model/mic thi app van chay - xem audio_alert.py).
+# 3. Vung an toan dang polygon (bam diem tren video) + che do ban dem
+#    (22h-05h: ra khoi vung bao sau 2 giay thay vi 5 giay, tang sang frame).
+# 4. Leo thang 2 nguoi Telegram: sau 5 phut khong ai xac nhan thi nhan
+#    nguoi thu 2 (second_chat_id); ack tu nguoi nao cung dung canh bao.
+# 5. Van toc roi (tam tut nhanh > 120 px/giay) + vung giuong (nam trong
+#    vung giuong thi khong bao te nga, chi theo doi khong cu dong).
+# Thuong mai v3 giu nguyen: dung thu 7 ngay + ma CAMERA-AI- (license.py).
 #
 # Chay:  python app.py   (venv da cai requirements.txt, Python 3.11)
 import json
@@ -62,10 +56,16 @@ try:
 except Exception:
     telegram_alert = None
 
+try:
+    import audio_alert
+except Exception:
+    audio_alert = None
+
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
-    AlertManager, DetectorState, VideoClipRecorder, is_valid_person_box,
-    pose_is_lying, should_run_detection,
+    AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
+    is_night_time, is_valid_person_box, pose_is_lying,
+    should_run_detection,
 )
 
 logging.basicConfig(
@@ -96,6 +96,23 @@ DEFAULT_CONFIG = {
     "telegram_chat_id": "",
     "license_key": "",
     "first_run_date": "",
+    # --- v4 ---
+    "long_lying_time": 90.0,
+    "escalation_minutes": 5.0,
+    "second_chat_id": "",
+    "audio_enabled": False,
+    "audio_threshold": 0.08,
+    "night_start": 22,
+    "night_end": 5,
+    "night_out_time": 2.0,
+    "safe_zone_polygon": [],
+    "bed_zone": [],
+    # --- v4.1 ---
+    # Che do test: bat len thi khong cu dong bao sau 30 giay (thay vi
+    # 300 giay mac dinh) va ra khoi vung bao sau 5 giay, de test nhanh
+    # ma khong phai doi 5 phut. Tat khi dung that.
+    "test_mode": False,
+    "missing_zone_time": 10.0,
 }
 
 THEMES = {
@@ -134,6 +151,39 @@ def load_config():
         cfg["safe_zone"] = z if len(z) == 4 else list(DEFAULT_CONFIG["safe_zone"])
     except Exception:
         cfg["safe_zone"] = list(DEFAULT_CONFIG["safe_zone"])
+    # v4: polygon vung an toan / vung giuong - chi giu diem hop le 0-1.
+    for key in ("safe_zone_polygon", "bed_zone"):
+        try:
+            pts = cfg.get(key) or []
+            if key == "bed_zone" and len(pts) == 4 and all(
+                    isinstance(v, (int, float)) for v in pts):
+                cfg[key] = [float(v) for v in pts]  # vung giuong dang chu nhat
+                continue
+            clean = []
+            for p in pts:
+                x, y = float(p[0]), float(p[1])
+                clean.append([max(0.0, min(1.0, x)), max(0.0, min(1.0, y))])
+            cfg[key] = clean if len(clean) >= 3 else []
+        except Exception:
+            cfg[key] = []
+    for key, default in (("long_lying_time", 90.0), ("escalation_minutes", 5.0),
+                         ("audio_threshold", 0.08), ("night_out_time", 2.0)):
+        try:
+            cfg[key] = float(cfg.get(key, default))
+        except Exception:
+            cfg[key] = default
+    for key, default in (("night_start", 22), ("night_end", 5)):
+        try:
+            cfg[key] = int(cfg.get(key, default)) % 24
+        except Exception:
+            cfg[key] = default
+    cfg["audio_enabled"] = bool(cfg.get("audio_enabled", False))
+    cfg["second_chat_id"] = str(cfg.get("second_chat_id") or "")
+    cfg["test_mode"] = bool(cfg.get("test_mode", False))
+    try:
+        cfg["missing_zone_time"] = float(cfg.get("missing_zone_time", 10.0))
+    except Exception:
+        cfg["missing_zone_time"] = 10.0
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
     return cfg
@@ -179,8 +229,26 @@ class CameraApp:
         self._drag_start = None
         self._drag_current = None
         self._zone = tuple(self.config["safe_zone"])
+        # v4: che do ve - "rect" (keo chu nhat, mac dinh), "polygon"
+        # (bam tung diem), "bed" (keo chu nhat vung giuong).
+        self._draw_mode = "rect"
+        self._polygon_points = [tuple(p) for p in self.config.get("safe_zone_polygon", [])]
+        self._bed_zone = self.config.get("bed_zone", [])
+        self._audio_monitor = None
+        self.audio_text = tk.StringVar(value="Âm thanh: tắt")
+        self.night_text = tk.StringVar(value="")
+        self._last_alert_text = {}
+        self._last_alert_photo = {}
+        self._last_escalation_check = 0.0
         self.status_text = tk.StringVar(value="Chua chay")
         self.fps_text = tk.StringVar(value="FPS: --")
+        # v4.1: dong ho dem nguoc truc tiep (nguoi dung thay dong ho
+        # chay thi biet tinh nang dang hoat dong, khong phai "chet").
+        self.timers_text = tk.StringVar(
+            value="Không cử động: 0s  •  Ngoài vùng: 0s")
+        self._last_timers = None
+        self._eff_inactivity = 300.0
+        self._eff_out = 5.0
         self.license_text = tk.StringVar(value="")
         self.alarm_var = tk.BooleanVar(value=bool(self.config.get("alarm_sound", True)))
         self.record_var = tk.BooleanVar(value=bool(self.config.get("record_video", True)))
@@ -302,6 +370,12 @@ class CameraApp:
                   text="Dat camera cach 2-3m, thay toan than. Keo chuot tren video de ve vung an toan.",
                   style="Sub.TLabel").pack(side="left", padx=10)
 
+        # v4.1: dong ho dem nguoc khong cu dong / ngoai vung.
+        timers_row = ttk.Frame(left)
+        timers_row.pack(fill="x", pady=(0, 2))
+        ttk.Label(timers_row, textvariable=self.timers_text,
+                  style="TLabel", font=("Segoe UI", 11, "bold")).pack(side="left")
+
         right = ttk.Frame(body, width=340)
         right.pack(side="right", fill="y")
         right.pack_propagate(False)
@@ -333,8 +407,13 @@ class CameraApp:
         self.entry_out = self._entry_row(settings, "Ra khoi vung sau:", str(self.config["out_time"]))
         self.entry_inactive = self._entry_row(settings, "Khong cu dong sau:", str(self.config["inactivity_time"]))
         self.entry_skip = self._entry_row(settings, "YOLO moi N frame:", str(self.config["frame_skip"]))
+        self.test_var = tk.BooleanVar(value=bool(self.config.get("test_mode", False)))
+        ttk.Checkbutton(settings,
+                        text="Chế độ test (không cử động 30s, ra khỏi vùng 5s)",
+                        variable=self.test_var).pack(anchor="w", pady=2)
         ttk.Label(settings,
-                  text="Khong cu dong mac dinh 300 giay = 5 phut. YOLO moi 3 frame thi nhe CPU.",
+                  text="Khong cu dong mac dinh 300 giay = 5 phut. Bat 'Chế độ test' de test "
+                       "nhanh trong 30 giay, tat di khi dung that. YOLO moi 3 frame thi nhe CPU.",
                   style="Muted.TLabel").pack(anchor="w", pady=4)
 
         zone_card = self._card(right)
@@ -342,14 +421,63 @@ class CameraApp:
         ttk.Label(zone_card, text="Vung an toan", style="Section.TLabel").pack(anchor="w")
         self.zone_text = tk.StringVar(value=self._zone_label())
         ttk.Label(zone_card, textvariable=self.zone_text, style="Card.TLabel").pack(anchor="w")
-        ttk.Button(zone_card, text="Dat lai vung mac dinh",
+        ttk.Label(zone_card, textvariable=self.night_text, style="Muted.TLabel").pack(anchor="w")
+        mode_row = ttk.Frame(zone_card, style="Card.TFrame")
+        mode_row.pack(fill="x", pady=4)
+        ttk.Button(mode_row, text="Vẽ chữ nhật",
+                   command=lambda: self._set_draw_mode("rect")).pack(
+            side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(mode_row, text="Vẽ polygon",
+                   command=lambda: self._set_draw_mode("polygon")).pack(
+            side="left", fill="x", expand=True, padx=2)
+        ttk.Button(mode_row, text="Vẽ vùng giường",
+                   command=lambda: self._set_draw_mode("bed")).pack(
+            side="left", fill="x", expand=True, padx=(2, 0))
+        ttk.Label(zone_card,
+                  text="Polygon: bấm từng điểm trên video, bấm 'Xong polygon' để lưu. "
+                       "Vùng giường: kéo chuột như vẽ chữ nhật.",
+                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
+        zone_btn_row = ttk.Frame(zone_card, style="Card.TFrame")
+        zone_btn_row.pack(fill="x", pady=4)
+        ttk.Button(zone_btn_row, text="Xong polygon",
+                   command=self._finish_polygon).pack(
+            side="left", fill="x", expand=True, padx=(0, 2))
+        ttk.Button(zone_btn_row, text="Xóa polygon",
+                   command=self._clear_polygon).pack(
+            side="left", fill="x", expand=True, padx=2)
+        ttk.Button(zone_btn_row, text="Xóa vùng giường",
+                   command=self._clear_bed_zone).pack(
+            side="left", fill="x", expand=True, padx=(2, 0))
+        ttk.Button(zone_card, text="Đặt lại vùng mặc định",
                    command=self._reset_zone).pack(fill="x", pady=4)
+
+        audio_card = self._card(right)
+        audio_card.pack(fill="x", pady=(0, 10))
+        ttk.Label(audio_card, text="Âm thanh (YAMNet, tùy chọn)",
+                  style="Section.TLabel").pack(anchor="w")
+        self.audio_var = tk.BooleanVar(value=bool(self.config.get("audio_enabled", False)))
+        ttk.Checkbutton(audio_card, text="Bật phát hiện tiếng khóc / kêu cứu",
+                        variable=self.audio_var).pack(anchor="w", pady=2)
+        ttk.Label(audio_card, textvariable=self.audio_text,
+                  style="Card.TLabel").pack(anchor="w")
+        ttk.Label(audio_card,
+                  text="Âm thanh chỉ phân loại trên máy, không ghi file, không gửi đi. "
+                       "Cần cài thêm tensorflow-hub + sounddevice (xem README). "
+                       "Thiếu thư viện thì app vẫn chạy, chỉ báo 'Âm thanh: tắt'.",
+                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
 
         tele = self._card(right)
         tele.pack(fill="x", pady=(0, 10))
         ttk.Label(tele, text="Telegram", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
         self.entry_token = self._entry_row(tele, "Token:", self.config["telegram_token"], show="*")
         self.entry_chat = self._entry_row(tele, "Chat ID:", self.config["telegram_chat_id"])
+        self.entry_second_chat = self._entry_row(
+            tele, "Chat ID người 2:", self.config.get("second_chat_id", ""))
+        ttk.Label(tele,
+                  text="Người 2 nhận báo KHẨN và nhận leo thang sau "
+                       f"{self.config.get('escalation_minutes', 5):.0f} phút không ai xác nhận. "
+                       "Để trống nếu chỉ có 1 người nhận.",
+                  style="Muted.TLabel", wraplength=300).pack(anchor="w")
         btn_row = ttk.Frame(tele, style="Card.TFrame")
         btn_row.pack(fill="x", pady=6)
         ttk.Button(btn_row, text="Luu cai dat", command=self.save_settings).pack(
@@ -389,7 +517,52 @@ class CameraApp:
 
     def _zone_label(self):
         z = self._zone
-        return f"Vung hien tai: x {z[0]:.2f}-{z[2]:.2f}, y {z[1]:.2f}-{z[3]:.2f}"
+        base = f"Vung hien tai: x {z[0]:.2f}-{z[2]:.2f}, y {z[1]:.2f}-{z[3]:.2f}"
+        if self._polygon_points:
+            base += f"  •  Polygon: {len(self._polygon_points)} diem"
+        if self._bed_zone:
+            base += "  •  Co vung giuong"
+        return base
+
+    def _set_draw_mode(self, mode):
+        self._draw_mode = mode
+        names = {"rect": "vẽ chữ nhật", "polygon": "vẽ polygon (bấm từng điểm)",
+                 "bed": "vẽ vùng giường (kéo chuột)"}
+        self.log(f"Chế độ vẽ: {names.get(mode, mode)}")
+
+    def _finish_polygon(self):
+        """Luu polygon da bam (can >= 3 diem) vao config."""
+        if len(self._polygon_points) < 3:
+            messagebox.showinfo("Polygon",
+                                "Cần bấm ít nhất 3 điểm trên video rồi mới bấm Xong polygon.")
+            return
+        self.config["safe_zone_polygon"] = [list(p) for p in self._polygon_points]
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+        self.zone_text.set(self._zone_label())
+        self.log(f"Đã lưu vùng an toàn polygon: {len(self._polygon_points)} điểm")
+
+    def _clear_polygon(self):
+        self._polygon_points = []
+        self.config["safe_zone_polygon"] = []
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+        self.zone_text.set(self._zone_label())
+        self.log("Đã xóa vùng an toàn polygon, về lại vùng chữ nhật")
+
+    def _clear_bed_zone(self):
+        self._bed_zone = []
+        self.config["bed_zone"] = []
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+        self.zone_text.set(self._zone_label())
+        self.log("Đã xóa vùng giường")
 
     def _reset_zone(self):
         self._zone = tuple(DEFAULT_CONFIG["safe_zone"])
@@ -407,6 +580,15 @@ class CameraApp:
             self.canvas_w, self.canvas_h = event.width, event.height
 
     def _zone_press(self, event):
+        if self._draw_mode == "polygon":
+            # Bam tung diem tren video -> them 1 dinh polygon (toa do 0-1).
+            rx = max(0.0, min(1.0, event.x / max(1, self.canvas_w)))
+            ry = max(0.0, min(1.0, event.y / max(1, self.canvas_h)))
+            self._polygon_points.append((rx, ry))
+            self.zone_text.set(self._zone_label())
+            self.log(f"Đã thêm điểm polygon {len(self._polygon_points)} "
+                     f"({rx:.2f}, {ry:.2f}) - bấm 'Xong polygon' khi đủ điểm")
+            return
         self._drag_start = (event.x, event.y)
         self._drag_current = (event.x, event.y)
 
@@ -414,6 +596,8 @@ class CameraApp:
         self._drag_current = (event.x, event.y)
 
     def _zone_release(self, event):
+        if self._draw_mode == "polygon":
+            return  # polygon luu bang nut "Xong polygon", khong phai keo
         if not self._drag_start:
             return
         x1, y1 = self._drag_start
@@ -426,7 +610,19 @@ class CameraApp:
         ry1 = min(y1, y2) / max(1, self.canvas_h)
         rx2 = max(x1, x2) / max(1, self.canvas_w)
         ry2 = max(y1, y2) / max(1, self.canvas_h)
-        self._zone = (max(0.0, rx1), max(0.0, ry1), min(1.0, rx2), min(1.0, ry2))
+        new_zone = (max(0.0, rx1), max(0.0, ry1), min(1.0, rx2), min(1.0, ry2))
+        if self._draw_mode == "bed":
+            # v4: vung giuong - nam trong nay thi khong bao te nga.
+            self._bed_zone = list(new_zone)
+            self.config["bed_zone"] = list(new_zone)
+            self.zone_text.set(self._zone_label())
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log.warning("Khong luu duoc vung giuong: %s", e)
+            self.log(f"Đã vẽ vùng giường: {self._zone_label()}")
+            return
+        self._zone = new_zone
         self.config["safe_zone"] = list(self._zone)
         self.zone_text.set(self._zone_label())
         try:
@@ -494,6 +690,9 @@ class CameraApp:
             self.config["record_video"] = bool(self.record_var.get())
             self.config["telegram_token"] = self.entry_token.get().strip()
             self.config["telegram_chat_id"] = self.entry_chat.get().strip()
+            self.config["second_chat_id"] = self.entry_second_chat.get().strip()
+            self.config["audio_enabled"] = bool(self.audio_var.get())
+            self.config["test_mode"] = bool(self.test_var.get())
             self.config["license_key"] = self.entry_license.get().strip()
             save_config(self.config)
             self._update_license_label()
@@ -563,20 +762,42 @@ class CameraApp:
                 return
         if not self.save_settings():
             return
+        # v4.1: che do test rut ngan nguong de test nhanh: khong cu dong
+        # 30 giay (thay vi 300), ra khoi vung 5 giay. Tat khi dung that.
+        test_mode = bool(self.config.get("test_mode", False))
+        self._eff_inactivity = 30.0 if test_mode else float(self.config["inactivity_time"])
+        self._eff_out = 5.0 if test_mode else float(self.config["out_time"])
+        if test_mode:
+            log.info("Che do test: khong cu dong 30s, ra khoi vung 5s")
         self.detector = DetectorState(
             fall_time=float(self.config["fall_time"]),
-            out_time=float(self.config["out_time"]),
-            inactivity_time=float(self.config["inactivity_time"]))
+            out_time=self._eff_out,
+            inactivity_time=self._eff_inactivity,
+            # v4
+            long_lying_time=float(self.config.get("long_lying_time", 90.0)),
+            bed_zone=self.config.get("bed_zone", []),
+            safe_polygon=self.config.get("safe_zone_polygon", []),
+            safe_zone=tuple(self.config["safe_zone"]),
+            night_start=int(self.config.get("night_start", 22)),
+            night_end=int(self.config.get("night_end", 5)),
+            night_out_time=float(self.config.get("night_out_time", 2.0)),
+            # v4.1: bien mat khoi khung hinh bao lau thi tinh la roi vung
+            missing_zone_time=float(self.config.get("missing_zone_time", 10.0)))
         self.manager = AlertManager(
             repeat=ALERT_REPEAT, interval=ALERT_INTERVAL, cooldown=ALERT_COOLDOWN,
             sender=self._telegram_sender,
             ack_check=(telegram_alert.is_acknowledged if telegram_alert else None),
-            saver=self._save_photo, beeper=self._beep_if_enabled)
+            saver=self._save_photo, beeper=self._beep_if_enabled,
+            # v4: leo thang cho nguoi thu 2
+            escalation_sender=self._escalation_sender,
+            escalation_minutes=float(self.config.get("escalation_minutes", 5.0)))
         if telegram_alert is not None:
             try:
                 telegram_alert.start_ack_listener()
             except Exception as e:
                 log.warning("Khong khoi dong duoc ack listener: %s", e)
+        # v4: am thanh - tuy chon, tat mac dinh, thieu model/mic thi van chay.
+        self._start_audio()
         self.running = True
         self.btn_start.config(state="disabled")
         self.btn_stop.config(state="normal")
@@ -587,6 +808,12 @@ class CameraApp:
 
     def stop(self):
         self.running = False
+        if self._audio_monitor is not None:
+            try:
+                self._audio_monitor.stop()
+            except Exception:
+                pass
+            self._audio_monitor = None
         if self.cap is not None:
             try:
                 self.cap.release()
@@ -597,6 +824,65 @@ class CameraApp:
         self.btn_stop.config(state="disabled")
         self._set_status("Da dung")
         self.log("Da dung giam sat")
+
+    # ---------- v4: am thanh / leo thang / bao KHAN ----------
+    def _start_audio(self):
+        """Bat giam sat am thanh neu nguoi dung bat trong cai dat.
+        Thieu model/mic thi bao loi nhe, app van chay binh thuong."""
+        self.audio_text.set("Âm thanh: tắt")
+        if not self.config.get("audio_enabled", False):
+            return
+        if audio_alert is None:
+            self.audio_text.set("Âm thanh: tắt (thiếu module audio_alert)")
+            log.warning("Khong tai duoc audio_alert, am thanh tat")
+            return
+        self._audio_monitor = audio_alert.AudioMonitor(
+            on_cry=self._on_cry,
+            threshold=float(self.config.get("audio_threshold", 0.08)))
+        if self._audio_monitor.start():
+            self.audio_text.set("Âm thanh: đang nghe (YAMNet)")
+            self.log("Đã bật phát hiện tiếng khóc / kêu cứu (YAMNet)")
+        else:
+            self.audio_text.set(
+                f"Âm thanh: tắt ({self._audio_monitor.status})")
+            log.warning("Khong bat duoc am thanh: %s",
+                        self._audio_monitor.status)
+            self._audio_monitor = None
+
+    def _on_cry(self, score):
+        """Callback khi YAMNet phat hien khoc/keu cuu keo dai.
+        Gui canh bao kind 'cry' (co nut ack nhu cac loai khac)."""
+        frame = self.last_frame
+        text = (f"CANH BAO: Phat hien tieng khoc / keu cuu! "
+                f"(diem YAMNet {score:.2f})")
+        # Gui tu thread am thanh -> dung queue de ve main thread an toan:
+        # _trigger_alert chi dung AlertManager (thread-safe) nen goi truc tiep duoc.
+        if self._trigger_alert("cry", text, frame):
+            self.log(f"Đã gửi cảnh báo tiếng khóc (điểm {score:.2f})")
+
+    def _escalation_sender(self, text, photo_path, kind):
+        """Gui leo thang cho nguoi thu 2 (second_chat_id)."""
+        if telegram_alert is None:
+            return
+        note = f"{text}\n(Lưu ý: đã {self.config.get('escalation_minutes', 5):.0f} phút mà chưa ai xác nhận)"
+        telegram_alert.send_to_second_chat(note, photo_path, kind=kind)
+
+    def _check_escalations(self):
+        """Kiem tra dinh ky (moi 5 giay): dot canh bao nao het thoi gian
+        leo thang ma chua ai xac nhan thi gui cho nguoi thu 2."""
+        if self.manager is None:
+            return
+        now = time.time()
+        if now - self._last_escalation_check < 5.0:
+            return
+        self._last_escalation_check = now
+        for kind in ("fall", "zone", "inactive", "cry"):
+            text = self._last_alert_text.get(kind)
+            if not text:
+                continue
+            if self.manager.check_escalation(
+                    kind, text, self._last_alert_photo.get(kind)):
+                self.log(f"Đã leo thang cảnh báo {kind} cho người thứ 2")
 
     def _on_close(self):
         self.stop()
@@ -629,6 +915,9 @@ class CameraApp:
         ok = self.manager.trigger(kind, text, frame)
         if not ok:
             return False
+        # v4: nho lai de leo thang cho nguoi thu 2 neu khong ai xac nhan.
+        self._last_alert_text[kind] = text
+        self._last_alert_photo[kind] = self._last_photo_path
         video_path = None
         if self.config.get("record_video", True):
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -645,6 +934,25 @@ class CameraApp:
                 target=telegram_alert.send_telegram_video,
                 args=(video_path, text, kind), daemon=True).start()
         return True
+
+    def _trigger_urgent(self, frame, fall_seconds):
+        """v4: bao KHAN khi nam lau sau te (1 lan / su kien). Gui cho
+        chat chinh (dot 3 lan nhu canh bao thuong) VA cho nguoi thu 2
+        ngay lap tuc (khong doi leo thang 5 phut)."""
+        if self.manager is None or self.detector is None:
+            return False
+        text = (f"🚨 KHẨN: Người bị ngã đã nằm yên "
+                f"{int(fall_seconds)} giây mà chưa tự dậy được! "
+                f"Hãy kiểm tra ngay.")
+        ok = self._trigger_alert("urgent", text, frame)
+        if ok:
+            self.detector.mark_urgent_sent()
+            if telegram_alert is not None:
+                telegram_alert.send_to_second_chat(
+                    text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
+                    self._last_photo_path, kind="urgent")
+            self.log(f"Đã gửi báo KHẨN (nằm {int(fall_seconds)}s sau té)")
+        return ok
 
     def test_alert(self):
         if not self.running or self.manager is None:
@@ -722,6 +1030,17 @@ class CameraApp:
             last_time = now
             if dt > 0:
                 self.fps = self.fps * 0.8 + (1.0 / dt) * 0.2 if self.fps else 1.0 / dt
+            # v4: ban dem + frame toi thi tang sang truoc khi detect
+            # (chi tang sang ban detect, anh goc trong recorder giu nguyen).
+            try:
+                if is_night_time(now, int(self.config.get("night_start", 22)),
+                                 int(self.config.get("night_end", 5))):
+                    import numpy as np
+                    if float(np.mean(frame)) < 60:
+                        frame = enhance_dark_frame(frame)
+                        self.last_frame = frame
+            except Exception:
+                pass
 
             status_list = []
             pose_lying = None
@@ -746,23 +1065,55 @@ class CameraApp:
             st = None
             if self.detector is not None:
                 zone = tuple(self.config["safe_zone"])
+                # v4: dong bo vung (chu nhat / polygon / giuong) moi frame,
+                # vi nguoi dung co the ve lai vung khi app dang chay.
+                self.detector.safe_zone = zone
+                self.detector.safe_polygon = self.config.get("safe_zone_polygon", [])
+                self.detector.bed_zone = self.config.get("bed_zone", [])
                 st = self.detector.update(box, 640, 480, now, pose_lying=pose_lying)
+                # v4.1: luu dong ho de hien dem nguoc truc tiep tren UI.
+                self._last_timers = {
+                    "inactive_seconds": st.get("inactive_seconds", 0.0),
+                    "inactive_target": self._eff_inactivity,
+                    "outside_seconds": st.get("outside_seconds", 0.0),
+                    "outside_target": st.get("out_time_effective",
+                                             self._eff_out),
+                    "missing_seconds": st.get("missing_seconds", 0.0),
+                    "person_found": st.get("person_found", False),
+                }
                 if st["person_found"] and st["valid_box"]:
                     if st["lying"]:
                         status_list.append("TE NGA!")
                         self._trigger_alert("fall", "CANH BAO: Phat hien te nga!", frame)
                     elif st["fall_seconds"] == 0 and telegram_alert is not None:
                         telegram_alert.clear_ack("fall")
-                    if st["outside"]:
-                        status_list.append("ROI VUNG AN TOAN!")
-                        self._trigger_alert("zone", "CANH BAO: Roi khoi vung an toan!", frame)
-                    elif st["outside_seconds"] == 0 and telegram_alert is not None:
-                        telegram_alert.clear_ack("zone")
+                    # v4: nam lau sau te -> bao KHAN (1 lan / su kien)
+                    if st.get("urgent_due"):
+                        status_list.append("KHAN: NAM LAU SAU TE!")
+                        self._trigger_urgent(frame, st["fall_seconds"])
                     if st["inactive"]:
                         status_list.append("KHONG CU DONG LAU!")
                         self._trigger_alert("inactive", "CANH BAO: Khong cu dong lau!", frame)
                     elif st["inactive_seconds"] < 1.0 and telegram_alert is not None:
                         telegram_alert.clear_ack("inactive")
+                # v4.1: roi vung phai bao CA KHI khong thay nguoi nua
+                # (nguoi di khoi khung hinh / di ra khoi phong). Truoc
+                # day khoi nay nam trong `if person_found` nen di khoi
+                # khung hinh la mat luon canh bao.
+                if st["outside"]:
+                    if st.get("person_found"):
+                        status_list.append("ROI VUNG AN TOAN!")
+                        self._trigger_alert("zone", "CANH BAO: Roi khoi vung an toan!", frame)
+                    else:
+                        status_list.append("KHONG THAY NGUOI - ROI VUNG!")
+                        self._trigger_alert(
+                            "zone",
+                            "CANH BAO: Khong thay nguoi trong vung an toan "
+                            "(co the da roi khoi phong)!", frame)
+                elif st["outside_seconds"] == 0 and telegram_alert is not None:
+                    telegram_alert.clear_ack("zone")
+                if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
+                    status_list.append("KHONG THAY NGUOI")
 
             annotated = self._annotate(frame, box, zone, status_list)
             self._put_queue(("frame", annotated, " | ".join(status_list)
@@ -834,13 +1185,47 @@ class CameraApp:
             return None
 
     def _annotate(self, frame, box, zone, status_list):
-        zx1 = int(640 * zone[0])
-        zy1 = int(480 * zone[1])
-        zx2 = int(640 * zone[2])
-        zy2 = int(480 * zone[3])
-        cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), (0, 255, 0), 2)
-        cv2.putText(frame, "VUNG AN TOAN", (zx1 + 10, zy1 + 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        # v4: vung an toan polygon (neu co) thi ve polygon, khong thi chu nhat.
+        poly = self.config.get("safe_zone_polygon", [])
+        if poly and len(poly) >= 3:
+            import numpy as np
+            pts = np.array([[(int(p[0] * 640), int(p[1] * 480))] for p in poly],
+                           dtype=np.int32)
+            cv2.polylines(frame, [pts], True, (0, 255, 0), 2)
+            cv2.putText(frame, "VUNG AN TOAN", (int(poly[0][0] * 640) + 10,
+                        int(poly[0][1] * 480) + 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        else:
+            zx1 = int(640 * zone[0])
+            zy1 = int(480 * zone[1])
+            zx2 = int(640 * zone[2])
+            zy2 = int(480 * zone[3])
+            cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), (0, 255, 0), 2)
+            cv2.putText(frame, "VUNG AN TOAN", (zx1 + 10, zy1 + 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        # v4: vung giuong (xanh duong) - nam trong nay khong bao te nga.
+        bed = self.config.get("bed_zone", [])
+        try:
+            if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
+                bx1, by1, bx2, by2 = (int(bed[0] * 640), int(bed[1] * 480),
+                                      int(bed[2] * 640), int(bed[3] * 480))
+                cv2.rectangle(frame, (bx1, by1), (bx2, by2), (255, 0, 0), 2)
+                cv2.putText(frame, "GIUONG", (bx1 + 10, by1 + 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+            elif bed and len(bed) >= 3:
+                import numpy as np
+                pts = np.array([[(int(p[0] * 640), int(p[1] * 480))] for p in bed],
+                               dtype=np.int32)
+                cv2.polylines(frame, [pts], True, (255, 0, 0), 2)
+                cv2.putText(frame, "GIUONG", (int(bed[0][0] * 640) + 10,
+                            int(bed[0][1] * 480) + 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+        except Exception:
+            pass
+        if is_night_time(time.time(), int(self.config.get("night_start", 22)),
+                         int(self.config.get("night_end", 5))):
+            cv2.putText(frame, "BAN DEM - bao nhanh khi ra khoi vung", (30, 80),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
         if box is not None:
             x1, y1, x2, y2 = box
             color = (0, 0, 255) if status_list else (0, 255, 0)
@@ -887,6 +1272,33 @@ class CameraApp:
                 _, msg = item
                 messagebox.showerror("Loi", msg)
                 self.log(msg)
+        # v4: nhan ban dem + kiem tra leo thang dinh ky (moi 5 giay).
+        # v4.1: cap nhat dong ho dem nguoc khong cu dong / ngoai vung.
+        try:
+            t = self._last_timers
+            if t is not None:
+                txt = (f"Không cử động: {t['inactive_seconds']:.0f}s / "
+                       f"{t['inactive_target']:.0f}s  •  Ngoài vùng: "
+                       f"{t['outside_seconds']:.0f}s / "
+                       f"{t['outside_target']:.0f}s")
+                if t.get("missing_seconds", 0.0) >= 2.0:
+                    txt += (f"  •  KHÔNG THẤY NGƯỜI "
+                            f"{t['missing_seconds']:.0f}s")
+                self.timers_text.set(txt)
+        except Exception:
+            pass
+        try:
+            if is_night_time(time.time(), int(self.config.get("night_start", 22)),
+                             int(self.config.get("night_end", 5))):
+                self.night_text.set(
+                    f"🌙 Ban đêm ({self.config.get('night_start', 22)}h-"
+                    f"{self.config.get('night_end', 5)}h): ra khỏi vùng báo sau "
+                    f"{self.config.get('night_out_time', 2.0):.0f} giây")
+            else:
+                self.night_text.set("")
+        except Exception:
+            pass
+        self._check_escalations()
         self.root.after(30, self._poll_display)
 
     def _draw_frame(self, frame):
@@ -902,11 +1314,27 @@ class CameraApp:
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor="nw", image=imgtk)
             # Ve lai vung an toan theo ti le canvas (khop voi anh da co gian).
-            z = self._zone
-            self.canvas.create_rectangle(
-                z[0] * self.canvas_w, z[1] * self.canvas_h,
-                z[2] * self.canvas_w, z[3] * self.canvas_h,
-                outline="#22C55E", width=2)
+            poly = self.config.get("safe_zone_polygon", [])
+            if poly and len(poly) >= 3:
+                pts = [(p[0] * self.canvas_w, p[1] * self.canvas_h) for p in poly]
+                self.canvas.create_polygon(pts, outline="#22C55E", width=2, fill="")
+            else:
+                z = self._zone
+                self.canvas.create_rectangle(
+                    z[0] * self.canvas_w, z[1] * self.canvas_h,
+                    z[2] * self.canvas_w, z[3] * self.canvas_h,
+                    outline="#22C55E", width=2)
+            # v4: ve diem polygon dang bam + vung giuong.
+            for (px, py) in self._polygon_points:
+                self.canvas.create_oval(px * self.canvas_w - 4, py * self.canvas_h - 4,
+                                        px * self.canvas_w + 4, py * self.canvas_h + 4,
+                                        fill="#FACC15", outline="")
+            bed = self.config.get("bed_zone", [])
+            if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
+                self.canvas.create_rectangle(
+                    bed[0] * self.canvas_w, bed[1] * self.canvas_h,
+                    bed[2] * self.canvas_w, bed[3] * self.canvas_h,
+                    outline="#3B82F6", width=2)
             if self._drag_start and self._drag_current:
                 x1, y1 = self._drag_start
                 x2, y2 = self._drag_current
