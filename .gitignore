@@ -1,3 +1,7 @@
 venv/
 __pycache__/
 *.pyc
+*.pt
+alerts/
+telegram_config.py
+config.json
