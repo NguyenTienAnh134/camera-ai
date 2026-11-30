@@ -1,6 +1,16 @@
-opencv-python
-numpy
-ultralytics
-mediapipe
-torch
-torchvision
+# Camera AI - Windows
+# Python 3.11 tren Windows (khuyen dung, xem README.md).
+# Cai dat:  pip install -r requirements.txt
+opencv-python>=5.0
+numpy>=1.26
+Pillow>=10.0
+requests>=2.31
+ultralytics>=8.0
+mediapipe>=1.2
+# mediapipe: tin hieu tu the thu 2 cho phat hien te nga (v3). Neu cai
+# mediapipe loi, app van chay duoc bang box-only (chi bao nham nhieu hon).
+# torch CPU se duoc cai theo ultralytics. Tren laptop cu (vi du GeForce 940M),
+# dung ban CPU, khong can CUDA.
+# PyInstaller chi can khi dong goi .exe (xem BUILD_WINDOWS.md), khong can
+# de chay app.py / main.py.
+# pyinstaller>=6.0
