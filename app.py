@@ -21,10 +21,18 @@ CONFIG_FILE = "config.json"
 DEFAULT_CONFIG = {
     "fall_time": 3.0,
     "out_time": 5.0,
-    "inactivity_time": 30.0,
+    "inactivity_time": 300.0,
     "telegram_token": "",
     "telegram_chat_id": ""
 }
+
+BG = "#F5F7FA"
+CARD = "#FFFFFF"
+TEXT = "#111827"
+MUTED = "#6B7280"
+GREEN = "#16A34A"
+GREEN_DARK = "#15803D"
+RED = "#DC2626"
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
@@ -46,64 +54,117 @@ def save_config(cfg):
 class CameraApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Camera AI - Giam sat tre em va nguoi gia")
-        self.root.geometry("1100x650")
+        self.root.title("Camera AI  -  Giam sat tre em va nguoi gia")
+        self.root.geometry("1120x680")
+        self.root.configure(bg=BG)
         self.config = load_config()
         self.running = False
         self.cap = None
         self.model = None
         self.thread = None
-        self.frame_img = None
+        self.photo = None
         self.status_text = tk.StringVar(value="Chua chay")
-        self.build_ui()
         self.lying_start = None
         self.outside_start = None
         self.last_center = None
         self.last_move_time = None
         self.last_alert = {"fall": 0, "zone": 0, "inactive": 0}
         os.makedirs("alerts", exist_ok=True)
+        self._style()
+        self.build_ui()
+
+    def _style(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except:
+            pass
+        style.configure("TFrame", background=BG)
+        style.configure("Card.TFrame", background=CARD)
+        style.configure("TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 10))
+        style.configure("Card.TLabel", background=CARD, foreground=TEXT, font=("Segoe UI", 10))
+        style.configure("Title.TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 16, "bold"))
+        style.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 10))
+        style.configure("Section.TLabel", background=CARD, foreground=TEXT, font=("Segoe UI", 11, "bold"))
+        style.configure("TEntry", padding=6)
+        style.configure("TButton", padding=8, font=("Segoe UI", 10))
+
+    def _card(self, parent):
+        f = ttk.Frame(parent, style="Card.TFrame", padding=12)
+        return f
+
+    def _entry_row(self, parent, label, value, show=None):
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text=label, style="Card.TLabel", width=18).pack(side="left")
+        e = ttk.Entry(row, width=24, show=show)
+        e.insert(0, value)
+        e.pack(side="left", fill="x", expand=True)
+        return e
 
     def build_ui(self):
-        left = tk.Frame(self.root)
-        left.pack(side="left", padx=10, pady=10)
-        self.video_label = tk.Label(left, text="Camera chua chay\nBam Bat dau de mo camera", width=80, height=30, bg="black", fg="white")
-        self.video_label.pack()
-        self.status_label = tk.Label(left, textvariable=self.status_text, font=("Arial", 14, "bold"), fg="green")
-        self.status_label.pack(pady=5)
+        main = ttk.Frame(self.root, padding=14)
+        main.pack(fill="both", expand=True)
 
-        right = tk.Frame(self.root)
-        right.pack(side="right", padx=10, pady=10, fill="y")
+        header = ttk.Frame(main)
+        header.pack(fill="x", pady=(0, 10))
+        ttk.Label(header, text="Camera AI", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="  Giam sat tre em va nguoi gia  •  Video chi xu ly tren may", style="Sub.TLabel").pack(side="left", pady=6)
 
-        tk.Label(right, text="Dieu khien", font=("Arial", 12, "bold")).pack()
-        self.btn_start = tk.Button(right, text="▶ Bat dau giam sat", bg="#4CAF50", fg="white", font=("Arial", 11, "bold"), width=25, command=self.start)
-        self.btn_start.pack(pady=5)
-        self.btn_stop = tk.Button(right, text="■ Dung", bg="#f44336", fg="white", font=("Arial", 11, "bold"), width=25, command=self.stop, state="disabled")
-        self.btn_stop.pack(pady=5)
+        body = ttk.Frame(main)
+        body.pack(fill="both", expand=True)
 
-        tk.Label(right, text="Cai dat (giay)", font=("Arial", 11, "bold")).pack(pady=(10, 0))
-        self.entry_fall = self._entry(right, "Te nga sau:", str(self.config["fall_time"]))
-        self.entry_out = self._entry(right, "Ra khoi vung sau:", str(self.config["out_time"]))
-        self.entry_inactive = self._entry(right, "Khong cu dong sau:", str(self.config["inactivity_time"]))
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 12))
 
-        tk.Label(right, text="Telegram", font=("Arial", 11, "bold")).pack(pady=(10, 0))
-        self.entry_token = self._entry(right, "Token:", self.config["telegram_token"])
-        self.entry_chat = self._entry(right, "Chat ID:", self.config["telegram_chat_id"])
+        video_card = self._card(left)
+        video_card.pack(fill="both", expand=True)
+        # Canvas is the fix: fixed 640x480 pixels, never a Label with small size
+        self.canvas = tk.Canvas(video_card, width=640, height=480, bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(320, 240, text="Camera chua chay\nBam Bat dau giam sat de mo camera", fill="white", font=("Segoe UI", 13), justify="center")
 
-        tk.Button(right, text="Luu cai dat", command=self.save_settings, width=25).pack(pady=5)
-        tk.Button(right, text="Test Telegram", command=self.test_telegram, width=25).pack(pady=5)
+        status_row = ttk.Frame(left)
+        status_row.pack(fill="x", pady=10)
+        self.status_pill = tk.Label(status_row, textvariable=self.status_text, font=("Segoe UI", 12, "bold"), bg="#E5E7EB", fg=TEXT, padx=14, pady=8)
+        self.status_pill.pack(side="left")
+        ttk.Label(status_row, text="Dat camera cach 2-3m, thay toan than de tranh bao nham.", style="Sub.TLabel").pack(side="left", padx=10)
 
-        tk.Label(right, text="Lich su canh bao", font=("Arial", 11, "bold")).pack(pady=(10, 0))
-        self.log_box = scrolledtext.ScrolledText(right, width=40, height=12)
-        self.log_box.pack()
+        right = ttk.Frame(body, width=330)
+        right.pack(side="right", fill="y")
+        right.pack_propagate(False)
 
-    def _entry(self, parent, label, value):
-        f = tk.Frame(parent)
-        f.pack(fill="x", pady=2)
-        tk.Label(f, text=label, width=18, anchor="w").pack(side="left")
-        e = tk.Entry(f, width=22)
-        e.insert(0, value)
-        e.pack(side="left")
-        return e
+        ctrl = self._card(right)
+        ctrl.pack(fill="x", pady=(0, 10))
+        ttk.Label(ctrl, text="Dieu khien", style="Section.TLabel").pack(anchor="w")
+        self.btn_start = tk.Button(ctrl, text="▶  Bat dau giam sat", bg=GREEN, fg="white", activebackground=GREEN_DARK, font=("Segoe UI", 11, "bold"), relief="flat", padx=10, pady=10, command=self.start)
+        self.btn_start.pack(fill="x", pady=(8, 6))
+        self.btn_stop = tk.Button(ctrl, text="■  Dung", bg=RED, fg="white", font=("Segoe UI", 11, "bold"), relief="flat", padx=10, pady=10, command=self.stop, state="disabled")
+        self.btn_stop.pack(fill="x")
+
+        settings = self._card(right)
+        settings.pack(fill="x", pady=(0, 10))
+        ttk.Label(settings, text="Cai dat  (giay)", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        self.entry_fall = self._entry_row(settings, "Te nga sau:", str(self.config["fall_time"]))
+        self.entry_out = self._entry_row(settings, "Ra khoi vung sau:", str(self.config["out_time"]))
+        self.entry_inactive = self._entry_row(settings, "Khong cu dong sau:", str(self.config["inactivity_time"]))
+        ttk.Label(settings, text="Mac dinh dung that: khong cu dong 300 giay = 5 phut.", style="Card.TLabel", foreground=MUTED, font=("Segoe UI", 9)).pack(anchor="w", pady=4)
+
+        tele = self._card(right)
+        tele.pack(fill="x", pady=(0, 10))
+        ttk.Label(tele, text="Telegram", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        self.entry_token = self._entry_row(tele, "Token:", self.config["telegram_token"], show="*")
+        self.entry_chat = self._entry_row(tele, "Chat ID:", self.config["telegram_chat_id"])
+        btn_row = ttk.Frame(tele, style="Card.TFrame")
+        btn_row.pack(fill="x", pady=6)
+        ttk.Button(btn_row, text="Luu cai dat", command=self.save_settings).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ttk.Button(btn_row, text="Test Telegram", command=self.test_telegram).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        hist = self._card(right)
+        hist.pack(fill="both", expand=True)
+        ttk.Label(hist, text="Lich su canh bao", style="Section.TLabel").pack(anchor="w")
+        self.log_box = scrolledtext.ScrolledText(hist, width=38, height=9, font=("Segoe UI", 9), bg="#F9FAFB", relief="flat", borderwidth=1)
+        self.log_box.pack(fill="both", expand=True, pady=6)
 
     def log(self, text):
         t = time.strftime("%H:%M:%S")
@@ -149,6 +210,8 @@ class CameraApp:
             messagebox.showerror("Loi", f"Khong load duoc YOLO: {e}")
             return
         self.cap = cv2.VideoCapture(0)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         if not self.cap.isOpened():
             messagebox.showerror("Loi", "Khong mo duoc camera!")
             return
@@ -156,6 +219,7 @@ class CameraApp:
         self.btn_start.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.status_text.set("Dang giam sat...")
+        self.status_pill.config(bg="#DCFCE7", fg=GREEN_DARK)
         self.log("Bat dau giam sat")
         self.thread = threading.Thread(target=self.camera_loop, daemon=True)
         self.thread.start()
@@ -167,6 +231,7 @@ class CameraApp:
         self.btn_start.config(state="normal")
         self.btn_stop.config(state="disabled")
         self.status_text.set("Da dung")
+        self.status_pill.config(bg="#E5E7EB", fg=TEXT)
         self.log("Da dung giam sat")
 
     def send_telegram(self, text, photo_path=None):
@@ -202,6 +267,7 @@ class CameraApp:
             ret, frame = self.cap.read()
             if not ret:
                 continue
+            frame = cv2.resize(frame, (640, 480))
             h_frame, w_frame = frame.shape[:2]
             zx1 = int(w_frame * SAFE_ZONE[0])
             zy1 = int(h_frame * SAFE_ZONE[1])
@@ -219,6 +285,8 @@ class CameraApp:
                     x1, y1, x2, y2 = map(int, box.xyxy[0])
                     w = x2 - x1
                     h = y2 - y1
+                    if h < 120 or w < 50:
+                        continue
                     cx = (x1 + x2) // 2
                     cy = (y1 + y2) // 2
                     aspect = w / h if h != 0 else 0
@@ -231,7 +299,7 @@ class CameraApp:
                         self.last_center = (cx, cy)
                         self.last_move_time = now
                     inactive_time = now - self.last_move_time if self.last_move_time else 0
-                    if aspect > 1.0:
+                    if aspect > 1.2:
                         if self.lying_start is None:
                             self.lying_start = now
                         elif now - self.lying_start >= self.config["fall_time"]:
@@ -265,21 +333,26 @@ class CameraApp:
             cv2.putText(frame, "VUNG AN TOAN", (zx1 + 10, zy1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
             if status_list:
                 text = " | ".join(status_list)
-                self.root.after(0, lambda t=text: self.status_text.set(t))
-                self.status_label.config(fg="red")
+                self.root.after(0, lambda t=text: self._set_status(t, True))
                 cv2.putText(frame, text, (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
             else:
-                self.root.after(0, lambda: self.status_text.set("BINH THUONG"))
-                self.status_label.config(fg="green")
+                self.root.after(0, lambda: self._set_status("BINH THUONG", False))
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(frame_rgb)
-            img = img.resize((640, 480))
             imgtk = ImageTk.PhotoImage(image=img)
             self.root.after(0, self._update_video, imgtk)
 
+    def _set_status(self, text, is_alert):
+        self.status_text.set(text)
+        if is_alert:
+            self.status_pill.config(bg="#FEE2E2", fg=RED)
+        else:
+            self.status_pill.config(bg="#DCFCE7", fg=GREEN_DARK)
+
     def _update_video(self, imgtk):
-        self.frame_img = imgtk
-        self.video_label.config(image=imgtk)
+        self.photo = imgtk
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor="nw", image=imgtk)
 
 if __name__ == "__main__":
     root = tk.Tk()
