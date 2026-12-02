@@ -67,6 +67,12 @@ try:
 except Exception:
     calibration_mod = None
 
+# v7: watchdog suc khoe he thong (thuan tuy, khong can Tkinter).
+try:
+    import system_health as system_health_mod
+except Exception:
+    system_health_mod = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
@@ -134,6 +140,14 @@ DEFAULT_CONFIG = {
     "calibration": {},
     "calibration_done": False,
     "calibration_skipped": False,
+    # --- v7: watchdog suc khoe he thong (xem system_health.py) ---
+    # Mat camera / Telegram / mic qua 60 giay moi bao (tranh bao nham
+    # vi 1 frame sot); bao lai sau 30 phut neu loi van tiep tuc;
+    # ping Telegram moi 6 gio neu khong co tin nao gui thanh cong.
+    "health_enabled": True,
+    "health_camera_down_seconds": 60.0,
+    "health_cooldown_minutes": 30.0,
+    "health_ping_hours": 6.0,
 }
 
 THEMES = {
@@ -225,6 +239,17 @@ def load_config():
         cfg["calibration"] = {}
     cfg["calibration_done"] = bool(cfg.get("calibration_done", False))
     cfg["calibration_skipped"] = bool(cfg.get("calibration_skipped", False))
+    # v7: watchdog - chi giu gia tri hop le.
+    cfg["health_enabled"] = bool(cfg.get("health_enabled", True))
+    for key, default, lo, hi in (
+            ("health_camera_down_seconds", 60.0, 10.0, 600.0),
+            ("health_cooldown_minutes", 30.0, 5.0, 240.0),
+            ("health_ping_hours", 6.0, 1.0, 24.0)):
+        try:
+            v = float(cfg.get(key, default))
+            cfg[key] = max(lo, min(hi, v))
+        except Exception:
+            cfg[key] = default
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
     return cfg
@@ -239,8 +264,15 @@ class CameraApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Camera AI  -  Giam sat tre em va nguoi gia")
-        self.root.geometry("1280x800")
-        self.root.minsize(1100, 700)
+        # v7.1: cua so vua man hinh. v6 dung 1280x800 co dinh, cao hon
+        # man hinh 1366x768 cua user nen phan duoi bi cat. Tinh theo
+        # kich thuoc man hinh that, van giu 1280x780 o man hinh lon.
+        _sw = self.root.winfo_screenwidth()
+        _sh = self.root.winfo_screenheight()
+        _w = min(1280, max(800, _sw - 40))
+        _h = min(780, max(600, _sh - 80))
+        self.root.geometry(f"{_w}x{_h}")
+        self.root.minsize(min(1100, _w), min(700, _h))
         self.config = load_config()
         try:
             save_config(self.config)  # luu first_run_date lan dau chay
@@ -307,6 +339,12 @@ class CameraApp:
         self.record_var = tk.BooleanVar(value=bool(self.config.get("record_video", True)))
         # v6: wizard hieu chinh camera (None khi khong mo).
         self._wiz = None
+        # v7: watchdog suc khoe he thong (None neu thieu module).
+        self.health = None
+        self.health_text = tk.StringVar(value="Sức khỏe hệ thống: ○ Chưa kiểm tra")
+        self._last_health_check = 0.0
+        self._health_banner_visible = False
+        self._make_health_monitor()
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -314,9 +352,10 @@ class CameraApp:
         self._update_license_label()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
-        # v6: lan dau chay (chua hieu chinh, chua bo qua) thi tu mo
-        # wizard sau 0,6 giay — bo qua duoc, khong chan app.
-        self.root.after(600, self._maybe_show_wizard)
+        # v7.1: KHONG tu mo wizard hieu chinh nua (v6: after(600) mo
+        # cua so 720x640 che mat cua so chinh, user tuong khong co
+        # nut mo camera). Thay bang nhac nho mau vang o the Dieu
+        # khien (xem build_ui) — user tu bam khi muon.
 
     # ---------- Giao dien v5 (CustomTkinter + fallback ttk) ----------
     def _style(self):
@@ -430,7 +469,14 @@ class CameraApp:
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True, padx=(0, 12))
 
+        # v7: banner do loi he thong (an mac dinh, chi hien khi watchdog
+        # da bao loi - de loi khong bi giau trong log).
+        self.health_banner = tk.Label(
+            left, text="", font=("Segoe UI", 12, "bold"),
+            bg=RED, fg="white", padx=10, pady=8, wraplength=900,
+            justify="left")
         video_card = self._card(left)
+        self._video_card = video_card
         video_card.pack(fill="both", expand=True)
         # GIU NGUYEN tk.Canvas (CustomTkinter khong co CTkCanvas); dat
         # Canvas lam con cua the CTk duoc, vi CTkFrame la Frame Tk.
@@ -444,6 +490,14 @@ class CameraApp:
         self.canvas.bind("<ButtonPress-1>", self._zone_press)
         self.canvas.bind("<B1-Motion>", self._zone_drag)
         self.canvas.bind("<ButtonRelease-1>", self._zone_release)
+
+        # v7.1: nut MO CAMERA to ngay duoi video (cot trai), de khong
+        # the bi cot phai cuon mat. Cung lenh start() nhu nut o the
+        # Dieu khien; 2 nut chia se trang thai (xem _set_start_buttons).
+        self.btn_start_big = ui_kit.make_button(
+            left, text="▶  MỞ CAMERA — Bắt đầu giám sát",
+            kind="primary", command=self.start)
+        self.btn_start_big.pack(fill="x", pady=(10, 0))
 
         status_row = ttk.Frame(left)
         status_row.pack(fill="x", pady=10)
@@ -504,18 +558,30 @@ class CameraApp:
             fill="x", pady=(8, 0))
 
         # ----- Cot phai 360 px, cuon doc -----
+        # v7.1: KHONG goi pack_propagate(False) o day. CTkScrollableFrame
+        # + pack_propagate(False) lam khung co lai 1x1 px, toan bo cot
+        # phai (nut Bat dau, Cai dat...) bien mat tren Windows.
         right = ui_kit.make_scroll(body, width=360)
         right.pack(side="right", fill="y")
-        try:
-            right.pack_propagate(False)
-        except Exception:
-            pass
 
         # Dieu khien — luon hien. Chi 2 nut mau day: Bat dau (xanh) / Dung (do).
         ctrl = self._card(right)
         ctrl.pack(fill="x", pady=(0, 10))
         ui_kit.make_label(ctrl, text="Điều khiển", kind="section").pack(
             anchor="w", padx=12, pady=(10, 2))
+        # v7.1: nhac nho hieu chinh 1 lan (thay cho wizard tu mo o v6).
+        if (not self.config.get("calibration_done")
+                and not self.config.get("calibration_skipped")):
+            self._calib_hint = tk.Label(
+                ctrl,
+                text="Chưa hiệu chỉnh camera — bấm “Hiệu chỉnh camera” "
+                     "để đo 1 phút (khuyến nghị), hoặc bấm MỞ CAMERA để dùng ngay.",
+                font=("Segoe UI", 11), bg=ui_kit.AMBER_BG,
+                fg=ui_kit.AMBER_TEXT, wraplength=320, justify="left",
+                padx=10, pady=8)
+            self._calib_hint.pack(fill="x", padx=12, pady=(4, 2))
+        else:
+            self._calib_hint = None
         self.btn_start = ui_kit.make_button(
             ctrl, text="▶  Bắt đầu giám sát", kind="primary", command=self.start)
         self.btn_start.pack(fill="x", padx=12, pady=(8, 6))
@@ -525,6 +591,9 @@ class CameraApp:
         self.btn_stop.configure(state="disabled")
         ui_kit.make_button(ctrl, text="Test cảnh báo", kind="secondary",
                            command=self.test_alert).pack(fill="x", padx=12, pady=2)
+        # v7: kiem tra he thong ngay (camera / Telegram / mic).
+        ui_kit.make_button(ctrl, text="🩺  Kiểm tra hệ thống", kind="secondary",
+                           command=self.test_system_health).pack(fill="x", padx=12, pady=2)
         # v6: mo lai wizard hieu chinh camera bat ky luc nao (khi dang dung).
         ui_kit.make_button(ctrl, text="🎯  Hiệu chỉnh camera", kind="secondary",
                            command=self.open_calibration_wizard).pack(
@@ -544,6 +613,8 @@ class CameraApp:
         ui_kit.make_label(status_card, textvariable=self.telegram_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
         ui_kit.make_label(status_card, textvariable=self.audio_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(status_card, textvariable=self.health_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
         ui_kit.make_label(status_card, textvariable=self.night_text,
                           kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
@@ -1077,17 +1148,6 @@ class CameraApp:
     # Logic tinh toan o calibration.py (test duoc headless); o day chi
     # la UI + doc camera + chay YOLO o thread rieng. Wizard dung
     # camera rieng nen chi mo khi app DANG DUNG (khong giam sat).
-    def _maybe_show_wizard(self):
-        """Lan dau chay: tu mo wizard 1 lan. Da hieu chinh hoac da bo
-        qua thi khong mo lai (mo lai bang nut 'Hieu chinh camera')."""
-        if self.config.get("calibration_done"):
-            return
-        if self.config.get("calibration_skipped"):
-            return
-        if self.running or self._wiz is not None:
-            return
-        self.open_calibration_wizard()
-
     def open_calibration_wizard(self):
         if self._wiz is not None:
             try:
@@ -1434,6 +1494,17 @@ class CameraApp:
             pass
 
     # ---------- Bat / dung ----------
+    def _set_start_buttons(self, state):
+        """v7.1: 2 nut mo camera (nut lon duoi video + nut o the Dieu
+        khien) luon cung trang thai."""
+        for name in ("btn_start", "btn_start_big"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
     def start(self):
         if self.running:
             return
@@ -1489,8 +1560,13 @@ class CameraApp:
                 log.warning("Khong khoi dong duoc ack listener: %s", e)
         # v4: am thanh - tuy chon, tat mac dinh, thieu model/mic thi van chay.
         self._start_audio()
+        # v7: reset watchdog moi lan bat dau giam sat.
+        self._make_health_monitor()
+        self._last_health_check = 0.0
+        self._hide_health_banner()
+        self.health_text.set("Sức khỏe hệ thống: ● Bình thường")
         self.running = True
-        self.btn_start.configure(state="disabled")
+        self._set_start_buttons("disabled")
         self.btn_stop.configure(state="normal")
         self._set_status("Dang giam sat...")
         self.log("Bat dau giam sat")
@@ -1499,6 +1575,8 @@ class CameraApp:
 
     def stop(self):
         self.running = False
+        self._hide_health_banner()
+        self.health_text.set("Sức khỏe hệ thống: ○ Đã dừng")
         if self._audio_monitor is not None:
             try:
                 self._audio_monitor.stop()
@@ -1511,8 +1589,8 @@ class CameraApp:
             except Exception:
                 pass
             self.cap = None
-        self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
+        self._set_start_buttons("normal")
         self._set_status("Da dung")
         self.log("Da dung giam sat")
 
@@ -1660,6 +1738,210 @@ class CameraApp:
         else:
             self.log("Canh bao test bi chan (dang trong 5 phut cooldown hoac da xac nhan)")
 
+    # ---------- v7: watchdog suc khoe he thong ----------
+    def _make_health_monitor(self):
+        """Tao moi HealthMonitor tu config (goi khi khoi dong app va
+        moi lan Bat dau giam sat de reset dong ho loi cu)."""
+        if system_health_mod is None:
+            self.health = None
+            return
+        try:
+            configured = (telegram_alert.telegram_configured()
+                          if telegram_alert is not None else bool(
+                              self.config.get("telegram_token")
+                              and self.config.get("telegram_chat_id")))
+        except Exception:
+            configured = False
+        self.health = system_health_mod.HealthMonitor(
+            camera_down_seconds=float(
+                self.config.get("health_camera_down_seconds", 60.0)),
+            cooldown_seconds=float(
+                self.config.get("health_cooldown_minutes", 30.0)) * 60.0,
+            ping_seconds=float(
+                self.config.get("health_ping_hours", 6.0)) * 3600.0,
+            telegram_configured=configured)
+
+    def _show_health_banner(self, text):
+        """Hien banner do tren video. Goi tu main thread (qua log /
+        _poll_display), khong goi truc tiep tu thread camera."""
+        try:
+            self.health_banner.configure(text=text)
+            if not self._health_banner_visible:
+                self.health_banner.pack(fill="x", pady=(0, 8),
+                                        before=self._video_card)
+                self._health_banner_visible = True
+        except Exception:
+            pass
+
+    def _hide_health_banner(self):
+        try:
+            if self._health_banner_visible:
+                self.health_banner.pack_forget()
+                self._health_banner_visible = False
+        except Exception:
+            pass
+
+    def _send_system_alert(self, text):
+        """Gui 1 canh bao he thong: keu bip + banner do + lich su +
+        Telegram 1 tin (KHONG dung co che gui 3 lan / nut ack nhu
+        canh bao te nga - loi he thong khong can xac nhan). Tra True
+        neu gui Telegram duoc (van bip/banner/lich su ca khi gui loi)."""
+        try:
+            self._beep_if_enabled()
+        except Exception:
+            pass
+        try:
+            self.root.after(0, lambda t=text: self._show_health_banner(t))
+        except Exception:
+            pass
+        try:
+            self.history.append("system", text)
+            self.root.after(0, self.refresh_history)
+        except Exception:
+            pass
+        log.warning("Canh bao he thong: %s", text)
+        self.log(text)
+        ok = False
+        if telegram_alert is not None:
+            try:
+                ok = telegram_alert.send_telegram_message(text)
+            except Exception as e:
+                log.warning("Khong gui duoc canh bao he thong: %s", e)
+        return ok
+
+    def _handle_health_events(self, events):
+        """Xu ly su kien tu HealthMonitor (goi tu thread camera - chi
+        dung ham thread-safe: _send_system_alert + log)."""
+        for ev in events or []:
+            if ev.get("kind") == "down":
+                self._send_system_alert(ev.get("text", "Lỗi hệ thống"))
+            elif ev.get("kind") == "recovered":
+                text = ev.get("text", "")
+                log.info("He thong khoi phuc: %s", text)
+                self.log(text)
+                if telegram_alert is not None:
+                    try:
+                        telegram_alert.send_telegram_message(text)
+                    except Exception:
+                        pass
+                try:
+                    self.history.append("system", text)
+                except Exception:
+                    pass
+                try:
+                    self.root.after(0, self._hide_health_banner)
+                except Exception:
+                    pass
+
+    def _health_check_now(self):
+        """Kiem tra dinh ky (moi 30 giay, goi tu _poll_display o main
+        thread): Telegram con song khong, mic con song khong, co den
+        luc ping Telegram 6 gio khong. Camera duoc kiem tra lien tuc
+        trong _worker_loop, khong kiem tra o day."""
+        if not self.running or self.health is None:
+            return
+        if not self.config.get("health_enabled", True):
+            return
+        now = time.time()
+        if now - self._last_health_check < 30.0:
+            return
+        self._last_health_check = now
+        # Telegram: chi kiem tra khi da cau hinh (chua cau hinh thi
+        # khong phai loi). getMe that bai 60 giay lien tuc moi bao.
+        if telegram_alert is not None:
+            try:
+                configured = telegram_alert.telegram_configured()
+            except Exception:
+                configured = False
+            if configured:
+                try:
+                    ok = telegram_alert.telegram_ok()
+                except Exception:
+                    ok = False
+                events = self.health.record_telegram_send(ok, now)
+                self._handle_health_events(events)
+                if ok and self.health.ping_due(now):
+                    ping = ("✅ Camera AI vẫn đang giám sát "
+                            "(kiểm tra định kỳ 6 giờ).")
+                    try:
+                        sent = telegram_alert.send_telegram_message(ping)
+                    except Exception:
+                        sent = False
+                    self.health.record_telegram_send(bool(sent), now)
+                    if sent:
+                        self.health.mark_ping_sent(now)
+        # Am thanh: chi kiem tra khi nguoi dung bat (tat = khong loi).
+        if self.config.get("audio_enabled", False):
+            audio_ok = (self._audio_monitor is not None
+                        and getattr(self._audio_monitor, "status", "")
+                        == "dang chay")
+            events = self.health.update("audio", audio_ok, now)
+            self._handle_health_events(events)
+        # Cap nhat dong trang thai he thong o the Trang thai.
+        try:
+            if self.health.any_alerted():
+                self.health_text.set(
+                    "Sức khỏe hệ thống: ✖ " + self.health.down_text())
+            elif self.health.any_down(now):
+                self.health_text.set(
+                    "Sức khỏe hệ thống: ▲ Đang kiểm tra lỗi…")
+            else:
+                self.health_text.set(
+                    "Sức khỏe hệ thống: ● Bình thường")
+        except Exception:
+            pass
+
+    def test_system_health(self):
+        """Nut 'Kiem tra he thong': kiem tra ngay camera / Telegram /
+        mic roi bao ket qua bang hop thoai (khong doi 30 giay)."""
+        if not self.running:
+            messagebox.showinfo(
+                "Kiểm tra hệ thống",
+                "Hãy bấm Bắt đầu giám sát trước, rồi mới kiểm tra.")
+            return
+        lines = []
+        cam_ok = self.cap is not None
+        try:
+            cam_ok = bool(self.cap is not None and self.cap.isOpened())
+        except Exception:
+            cam_ok = False
+        lines.append(f"Camera: {'● Bình thường' if cam_ok else '✖ Lỗi'}")
+        tele_ok = None
+        if telegram_alert is not None:
+            try:
+                if telegram_alert.telegram_configured():
+                    tele_ok = telegram_alert.telegram_ok()
+                    lines.append(
+                        "Telegram: "
+                        + ("● Bình thường" if tele_ok
+                           else "✖ Lỗi (kiểm tra Token / mạng)"))
+                    if self.health is not None:
+                        self.health.record_telegram_send(
+                            bool(tele_ok), time.time())
+                else:
+                    lines.append("Telegram: ○ Chưa cấu hình")
+            except Exception as e:
+                lines.append(f"Telegram: ✖ Lỗi ({e})")
+        else:
+            lines.append("Telegram: ○ Chưa có module")
+        if self.config.get("audio_enabled", False):
+            audio_ok = (self._audio_monitor is not None
+                        and getattr(self._audio_monitor, "status", "")
+                        == "dang chay")
+            lines.append(f"Âm thanh: {'● Bình thường' if audio_ok else '✖ Lỗi'}")
+        else:
+            lines.append("Âm thanh: ○ Tắt (không kiểm tra)")
+        msg = "\n".join(lines)
+        if cam_ok and tele_ok is not False:
+            messagebox.showinfo("Kiểm tra hệ thống", msg)
+            self.log("Kiểm tra hệ thống: bình thường")
+        else:
+            messagebox.showwarning("Kiểm tra hệ thống", msg)
+            self.log("Kiểm tra hệ thống: " + msg.replace("\n", " | "))
+            if not cam_ok and self.health is not None:
+                self._handle_health_events(self.health.update(
+                    "camera", False, time.time()))
+
     # ---------- Vong lap camera (thread rieng, khong cham Tkinter) ----------
     def _worker_loop(self):
         try:
@@ -1699,10 +1981,26 @@ class CameraApp:
             ret, frame = self.cap.read() if self.cap is not None else (False, None)
             if not ret or frame is None:
                 fail_count += 1
+                # v7: watchdog camera - bao khi loi keo dai du nguong
+                # (60 giay), khong doi den luc mo lai that bai.
+                if self.health is not None and self.config.get(
+                        "health_enabled", True):
+                    self._handle_health_events(self.health.update(
+                        "camera", False, time.time()))
                 if fail_count > 30:
                     log.warning("Mat ket noi camera, dang thu mo lai...")
                     self._put_queue(("status", "Mat ket noi camera - dang thu mo lai...", True))
                     if not self._open_camera():
+                        # v7: truoc v7 app dung im lang o day (chi hien
+                        # loi tren man hinh). Gio gui canh bao he thong
+                        # cho gia dinh truoc khi dung, ke ca khi camera
+                        # moi mat vai giay (chua du 60 giay de watchdog
+                        # tu bao) - vi mo lai that bai la bang chung
+                        # chac chan camera da chet, khong phai nhieu.
+                        self._send_system_alert(
+                            "⚠️ CẢNH BÁO HỆ THỐNG: Mất camera, không mở "
+                            "lại được! App đã dừng giám sát — kiểm tra "
+                            "webcam / camera USB rồi bấm Bắt đầu lại.")
                         self._put_queue(("error", "Khong mo lai duoc camera. "
                                                  "Kiem tra webcam roi bam Bat dau lai."))
                         self.root.after(0, self.stop)
@@ -1711,6 +2009,12 @@ class CameraApp:
                 time.sleep(0.05)
                 continue
             fail_count = 0
+            # v7: doc duoc frame tro lai -> camera khoi phuc (neu truoc
+            # do watchdog da bao loi thi gui tin "da hoat dong lai").
+            if self.health is not None and self.config.get(
+                    "health_enabled", True):
+                self._handle_health_events(self.health.update(
+                    "camera", True, time.time()))
             frame = cv2.resize(frame, (640, 480))
             self.last_frame = frame
             if self.config.get("record_video", True):
@@ -1987,6 +2291,11 @@ class CameraApp:
         except Exception:
             pass
         self._check_escalations()
+        # v7: kiem tra suc khoe dinh ky (Telegram / mic / ping 6 gio).
+        try:
+            self._health_check_now()
+        except Exception:
+            pass
         self.root.after(30, self._poll_display)
 
     def _draw_frame(self, frame):

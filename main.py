@@ -28,6 +28,13 @@ from camera_ai_core import (
     is_night_time, is_valid_person_box, should_run_detection,
 )
 
+# v7: watchdog suc khoe he thong (xem system_health.py). Thieu module
+# thi main.py van chay nhu cu, chi khong co canh bao he thong.
+try:
+    import system_health as system_health_mod
+except Exception:
+    system_health_mod = None
+
 
 def _beep():
     try:
@@ -50,7 +57,10 @@ def _load_config():
            "night_out_time": 2.0, "safe_zone_polygon": [], "bed_zone": [],
            # v4.1: che do test (khong cu dong 30s thay vi 300s) +
            # bien mat khoi khung hinh bao lau thi tinh la roi vung.
-           "test_mode": False, "missing_zone_time": 10.0}
+           "test_mode": False, "missing_zone_time": 10.0,
+           # v7: watchdog (mat camera / Telegram qua 60 giay moi bao).
+           "health_enabled": True, "health_camera_down_seconds": 60.0,
+           "health_cooldown_minutes": 30.0, "health_ping_hours": 6.0}
     try:
         import json
         if os.path.exists("config.json"):
@@ -163,6 +173,28 @@ def main():
     last_escalation_check = 0.0
     last_timer_print = 0.0  # v4.1: in dong ho dem nguoc moi 5 giay
 
+    # v7: watchdog suc khoe he thong (chi camera o ban headless).
+    health = None
+    if system_health_mod is not None and cfg.get("health_enabled", True):
+        health = system_health_mod.HealthMonitor(
+            camera_down_seconds=float(
+                cfg.get("health_camera_down_seconds", 60.0)),
+            cooldown_seconds=float(
+                cfg.get("health_cooldown_minutes", 30.0)) * 60.0,
+            ping_seconds=float(
+                cfg.get("health_ping_hours", 6.0)) * 3600.0,
+            telegram_configured=has_telegram)
+
+    def _handle_health_events(events):
+        for ev in events or []:
+            print(ev.get("text", ""))
+            if has_telegram:
+                try:
+                    import telegram_alert as _ta
+                    _ta.send_telegram_message(ev.get("text", ""))
+                except Exception:
+                    pass
+
     frame_index = 0
     last_box = None
     fail_count = 0
@@ -170,18 +202,36 @@ def main():
         ret, frame = cap.read()
         if not ret:
             fail_count += 1
+            # v7: bao khi camera loi keo dai du 60 giay.
+            if health is not None:
+                _handle_health_events(
+                    health.update("camera", False, time.time()))
             if fail_count > 30:
                 print("Mat ket noi camera, dang thu mo lai...")
                 cap.release()
                 time.sleep(2)
                 cap = _open_camera()
                 if cap is None:
-                    print("Khong mo lai duoc camera, dung.")
+                    # v7: truoc v7 chi in ra console roi dung (im lang
+                    # voi gia dinh). Gio gui canh bao he thong truoc.
+                    msg = ("⚠️ CẢNH BÁO HỆ THỐNG: Mất camera, không mở "
+                           "lại được! App đã dừng giám sát.")
+                    print(msg)
+                    if has_telegram:
+                        try:
+                            import telegram_alert as _ta
+                            _ta.send_telegram_message(msg)
+                        except Exception:
+                            pass
                     break
                 fail_count = 0
             time.sleep(0.05)
             continue
         fail_count = 0
+        # v7: doc duoc frame tro lai -> camera khoi phuc.
+        if health is not None:
+            _handle_health_events(
+                health.update("camera", True, time.time()))
         frame = cv2.resize(frame, (640, 480))
         if cfg.get("record_video", True):
             recorder.add_frame(frame)

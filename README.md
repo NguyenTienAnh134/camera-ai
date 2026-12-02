@@ -72,6 +72,30 @@ Tải dataset để kiểm chứng (không tải tự động trong script):
   Khóa ngưỡng trước khi đo, không chỉnh ngưỡng để số đẹp trên cùng
   tập — xem NEXT_LOOP.md §1.3.
 
+## Tính năng mới v7 — watchdog sức khỏe hệ thống (xem NEXT_LOOP.md §4.3, TEST_REPORT_v7.md)
+
+Trước v7, mất camera / mất Telegram / hỏng mic đều **im lặng** — gia
+đình tưởng app vẫn đang giám sát trong khi thật ra không. V7 sửa đúng
+chỗ đó, không đổi ngưỡng phát hiện té ngã / vùng / không cử động nào.
+
+| Tính năng | Cách hoạt động |
+|---|---|
+| **Báo mất camera** | Camera lỗi liên tục 60 giây → gửi Telegram "⚠️ CẢNH BÁO HỆ THỐNG: camera đã lỗi 60 giây", kêu bip, hiện banner đỏ trên video, ghi lịch sử. Lỗi kéo dài thì báo lại sau 30 phút. Camera sống lại → gửi tin "camera đã hoạt động lại", banner biến mất |
+| **Báo mất camera không mở lại được** | App thử mở lại camera thất bại → gửi ngay tin "Mất camera, không mở lại được! App đã dừng giám sát" cho gia đình trước khi dừng (trước v7 chỉ hiện lỗi trên màn hình) |
+| **Báo mất Telegram** | App kiểm tra `getMe` mỗi 30 giây; lỗi 60 giây liên tục thì báo hệ thống. 6 giờ không có tin nào gửi thành công thì gửi 1 tin ping "Camera AI vẫn đang giám sát" để chứng minh đường Telegram còn sống |
+| **Báo hỏng mic** | Chỉ khi đã bật âm thanh: mic / YAMNet lỗi 60 giây thì báo như camera |
+| **Nút "🩺 Kiểm tra hệ thống"** | Ở thẻ Điều khiển: kiểm tra ngay camera / Telegram / mic, báo kết quả bằng hộp thoại, không đợi 30 giây |
+
+Cảnh báo hệ thống gửi **riêng 1 tin, không dùng nút xác nhận** (không
+phải cảnh báo té ngã 3 lần / 5 phút). Cài đặt mới v7 (trong
+`config.json`): `health_enabled` (bật/tắt watchdog, mặc định bật),
+`health_camera_down_seconds` (60), `health_cooldown_minutes` (30),
+`health_ping_hours` (6).
+
+Test mất camera thật: đang giám sát thì rút webcam USB, đợi 60 giây,
+kiểm tra điện thoại có tin "CẢNH BÁO HỆ THỐNG: camera" không, cắm lại
+webcam, kiểm tra tin "đã hoạt động lại".
+
 ## Tính năng mới v4 (xem RESEARCH.md §8–§10)
 
 | Tính năng | Cách hoạt động |

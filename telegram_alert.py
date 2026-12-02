@@ -55,6 +55,29 @@ def _load_credentials():
     return "", ""
 
 
+def telegram_configured():
+    """True neu da co token + chat_id (tu telegram_config.py hoac
+    config.json). Dung de watchdog biet co nen kiem tra Telegram khong
+    - chua cau hinh thi khong phai la 'loi Telegram'."""
+    token, chat_id = _load_credentials()
+    return bool(token and chat_id)
+
+
+def telegram_ok():
+    """Kiem tra duong Telegram con song khong bang getMe (khong gui
+    tin). Tra True neu Bot API tra ok, False neu loi mang / token sai
+    / chua cau hinh. Dung cho watchdog v7 (kiem tra 30 giay/lan)."""
+    token, _chat_id = _load_credentials()
+    if not token:
+        return False
+    try:
+        r = requests.get(
+            f"https://api.telegram.org/bot{token}/getMe", timeout=5)
+        return r.status_code == 200 and bool(r.json().get("ok"))
+    except Exception:
+        return False
+
+
 def get_second_chat_id():
     """Chat ID nguoi thu 2 (leo thang / bao KHAN), '' neu chua cau hinh.
     Doc tu config.json (second_chat_id) hoac telegram_config.py
