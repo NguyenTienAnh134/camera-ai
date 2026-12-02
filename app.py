@@ -264,15 +264,8 @@ class CameraApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Camera AI  -  Giam sat tre em va nguoi gia")
-        # v7.1: cua so vua man hinh. v6 dung 1280x800 co dinh, cao hon
-        # man hinh 1366x768 cua user nen phan duoi bi cat. Tinh theo
-        # kich thuoc man hinh that, van giu 1280x780 o man hinh lon.
-        _sw = self.root.winfo_screenwidth()
-        _sh = self.root.winfo_screenheight()
-        _w = min(1280, max(800, _sw - 40))
-        _h = min(780, max(600, _sh - 80))
-        self.root.geometry(f"{_w}x{_h}")
-        self.root.minsize(min(1100, _w), min(700, _h))
+        self.root.geometry("1280x800")
+        self.root.minsize(1100, 700)
         self.config = load_config()
         try:
             save_config(self.config)  # luu first_run_date lan dau chay
@@ -352,10 +345,9 @@ class CameraApp:
         self._update_license_label()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
-        # v7.1: KHONG tu mo wizard hieu chinh nua (v6: after(600) mo
-        # cua so 720x640 che mat cua so chinh, user tuong khong co
-        # nut mo camera). Thay bang nhac nho mau vang o the Dieu
-        # khien (xem build_ui) — user tu bam khi muon.
+        # v6: lan dau chay (chua hieu chinh, chua bo qua) thi tu mo
+        # wizard sau 0,6 giay — bo qua duoc, khong chan app.
+        self.root.after(600, self._maybe_show_wizard)
 
     # ---------- Giao dien v5 (CustomTkinter + fallback ttk) ----------
     def _style(self):
@@ -491,14 +483,6 @@ class CameraApp:
         self.canvas.bind("<B1-Motion>", self._zone_drag)
         self.canvas.bind("<ButtonRelease-1>", self._zone_release)
 
-        # v7.1: nut MO CAMERA to ngay duoi video (cot trai), de khong
-        # the bi cot phai cuon mat. Cung lenh start() nhu nut o the
-        # Dieu khien; 2 nut chia se trang thai (xem _set_start_buttons).
-        self.btn_start_big = ui_kit.make_button(
-            left, text="▶  MỞ CAMERA — Bắt đầu giám sát",
-            kind="primary", command=self.start)
-        self.btn_start_big.pack(fill="x", pady=(10, 0))
-
         status_row = ttk.Frame(left)
         status_row.pack(fill="x", pady=10)
         self.status_pill = tk.Label(status_row,
@@ -558,30 +542,18 @@ class CameraApp:
             fill="x", pady=(8, 0))
 
         # ----- Cot phai 360 px, cuon doc -----
-        # v7.1: KHONG goi pack_propagate(False) o day. CTkScrollableFrame
-        # + pack_propagate(False) lam khung co lai 1x1 px, toan bo cot
-        # phai (nut Bat dau, Cai dat...) bien mat tren Windows.
         right = ui_kit.make_scroll(body, width=360)
         right.pack(side="right", fill="y")
+        try:
+            right.pack_propagate(False)
+        except Exception:
+            pass
 
         # Dieu khien — luon hien. Chi 2 nut mau day: Bat dau (xanh) / Dung (do).
         ctrl = self._card(right)
         ctrl.pack(fill="x", pady=(0, 10))
         ui_kit.make_label(ctrl, text="Điều khiển", kind="section").pack(
             anchor="w", padx=12, pady=(10, 2))
-        # v7.1: nhac nho hieu chinh 1 lan (thay cho wizard tu mo o v6).
-        if (not self.config.get("calibration_done")
-                and not self.config.get("calibration_skipped")):
-            self._calib_hint = tk.Label(
-                ctrl,
-                text="Chưa hiệu chỉnh camera — bấm “Hiệu chỉnh camera” "
-                     "để đo 1 phút (khuyến nghị), hoặc bấm MỞ CAMERA để dùng ngay.",
-                font=("Segoe UI", 11), bg=ui_kit.AMBER_BG,
-                fg=ui_kit.AMBER_TEXT, wraplength=320, justify="left",
-                padx=10, pady=8)
-            self._calib_hint.pack(fill="x", padx=12, pady=(4, 2))
-        else:
-            self._calib_hint = None
         self.btn_start = ui_kit.make_button(
             ctrl, text="▶  Bắt đầu giám sát", kind="primary", command=self.start)
         self.btn_start.pack(fill="x", padx=12, pady=(8, 6))
@@ -1148,6 +1120,17 @@ class CameraApp:
     # Logic tinh toan o calibration.py (test duoc headless); o day chi
     # la UI + doc camera + chay YOLO o thread rieng. Wizard dung
     # camera rieng nen chi mo khi app DANG DUNG (khong giam sat).
+    def _maybe_show_wizard(self):
+        """Lan dau chay: tu mo wizard 1 lan. Da hieu chinh hoac da bo
+        qua thi khong mo lai (mo lai bang nut 'Hieu chinh camera')."""
+        if self.config.get("calibration_done"):
+            return
+        if self.config.get("calibration_skipped"):
+            return
+        if self.running or self._wiz is not None:
+            return
+        self.open_calibration_wizard()
+
     def open_calibration_wizard(self):
         if self._wiz is not None:
             try:
@@ -1494,17 +1477,6 @@ class CameraApp:
             pass
 
     # ---------- Bat / dung ----------
-    def _set_start_buttons(self, state):
-        """v7.1: 2 nut mo camera (nut lon duoi video + nut o the Dieu
-        khien) luon cung trang thai."""
-        for name in ("btn_start", "btn_start_big"):
-            btn = getattr(self, name, None)
-            if btn is not None:
-                try:
-                    btn.configure(state=state)
-                except Exception:
-                    pass
-
     def start(self):
         if self.running:
             return
@@ -1566,7 +1538,7 @@ class CameraApp:
         self._hide_health_banner()
         self.health_text.set("Sức khỏe hệ thống: ● Bình thường")
         self.running = True
-        self._set_start_buttons("disabled")
+        self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self._set_status("Dang giam sat...")
         self.log("Bat dau giam sat")
@@ -1589,8 +1561,8 @@ class CameraApp:
             except Exception:
                 pass
             self.cap = None
+        self.btn_start.configure(state="normal")
         self.btn_stop.configure(state="disabled")
-        self._set_start_buttons("normal")
         self._set_status("Da dung")
         self.log("Da dung giam sat")
 
