@@ -9,14 +9,14 @@
 ; Cach bien dich (tren Windows, da cai Inno Setup 6):
 ;   1. Mo file nay bang Inno Setup Compiler (hoac chay:
 ;      "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss)
-;   2. File cai dat ra o: installer\Output\CameraAI-Setup-17.0.0.exe
+;   2. File cai dat ra o: installer\Output\CameraAI-Setup-18.0.0.exe
 ;
 ; KHI RA BAN MOI: doi so phien ban o 3 cho — version.py, VERSION.txt
 ; (o goc repo) va #define MyAppVersion ben duoi (test
 ; test_updater_v11.py chi kiem tra 2 cho dau; cho nay phai doi
 ; tay, xem TEST_REPORT_v11.md).
 #define MyAppName "Camera AI"
-#define MyAppVersion "17.0.0"
+#define MyAppVersion "18.0.0"
 #define MyAppPublisher "Camera AI"
 #define MyAppExeName "CameraAI.exe"
 
@@ -89,5 +89,15 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,Camera AI}"; 
 ; alerts/ (anh/video canh bao) — 2 thu nay do app tao ra luc
 ; chay, khong phai file cai dat, nen go cai dat van giu lai.
 ; Muon xoa sach hoan toan thi xoa tay thu muc {app} sau khi go.
+; v18 — LUU Y ve khoa Run khoi dong cung Windows: toggle
+; "Khoi dong cung Windows" trong Cai dat ghi khoa Registry
+; HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CameraAI
+; (xem autostart.py). Tat toggle thi app tu xoa khoa. Bo cai dat
+; KHONG tu xoa khoa nay (chi xoa file): neu go cai dat khi toggle
+; dang bat, khoa Run se tro den file .exe khong con ton tai
+; (Windows bo qua lenh loi, khong bao loi) — truoc khi go, tat
+; toggle trong app, hoac xoa tay gia tri CameraAI o Registry
+; (regedit). Vong sau co the them [Registry] uninsdeletevalue
+; de go sach tu dong.
 Type: files; Name: "{app}\app.log"
 Type: files; Name: "{app}\*.pyc"
