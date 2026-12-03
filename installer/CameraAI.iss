@@ -16,7 +16,7 @@
 ; test_updater_v11.py chi kiem tra 2 cho dau; cho nay phai doi
 ; tay, xem TEST_REPORT_v11.md).
 #define MyAppName "Camera AI"
-#define MyAppVersion "14.0.0"
+#define MyAppVersion "15.0.0"
 #define MyAppPublisher "Camera AI"
 #define MyAppExeName "CameraAI.exe"
 
