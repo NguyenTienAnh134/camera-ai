@@ -9,14 +9,14 @@
 ; Cach bien dich (tren Windows, da cai Inno Setup 6):
 ;   1. Mo file nay bang Inno Setup Compiler (hoac chay:
 ;      "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss)
-;   2. File cai dat ra o: installer\Output\CameraAI-Setup-11.0.0.exe
+;   2. File cai dat ra o: installer\Output\CameraAI-Setup-13.0.0.exe
 ;
 ; KHI RA BAN MOI: doi so phien ban o 3 cho — version.py, VERSION.txt
 ; (o goc repo) va #define MyAppVersion ben duoi (test
 ; test_updater_v11.py chi kiem tra 2 cho dau; cho nay phai doi
 ; tay, xem TEST_REPORT_v11.md).
 #define MyAppName "Camera AI"
-#define MyAppVersion "12.0.0"
+#define MyAppVersion "13.0.0"
 #define MyAppPublisher "Camera AI"
 #define MyAppExeName "CameraAI.exe"
 
@@ -40,9 +40,13 @@ WizardStyle=modern
 PrivilegesRequired=admin
 ; Windows 10 tro len (app dung Python 3.11).
 MinVersion=10.0
-; Hien "Camera AI 11.0.0" o Add/Remove Programs.
+; Hien "Camera AI 13.0.0" o Add/Remove Programs.
 VersionInfoVersion={#MyAppVersion}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
+; v13: icon app (hien o Add/Remove Programs + shortcut) va anh
+; trai cua so wizard (assets/wizard.bmp 164x314).
+SetupIconFile=..\assets\icon.ico
+WizardImageFile=..\assets\wizard.bmp
 
 [Languages]
 Name: "vietnamese"; MessagesFile: "compiler:Languages\Vietnamese.isl"
@@ -61,6 +65,10 @@ Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; Neu thieu file nay luc bien dich, bo dong nay di — app se tu tai
 ; model lan dau chay (can mang), chi cham lan dau.
 Source: "..\yolov8n.pt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; v13: icon app de canh .exe (app doc luc chay de hien icon header
+; va icon cua so — neu chay .exe truc tiep ma khong qua installer).
+Source: "..\assets\icon.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 ; Tai lieu di kem (de user doc offline).
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\DISCLAIMER.md"; DestDir: "{app}"; Flags: ignoreversion
