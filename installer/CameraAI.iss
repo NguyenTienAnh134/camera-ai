@@ -9,14 +9,14 @@
 ; Cach bien dich (tren Windows, da cai Inno Setup 6):
 ;   1. Mo file nay bang Inno Setup Compiler (hoac chay:
 ;      "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss)
-;   2. File cai dat ra o: installer\Output\CameraAI-Setup-19.0.0.exe
+;   2. File cai dat ra o: installer\Output\CameraAI-Setup-20.0.0.exe
 ;
 ; KHI RA BAN MOI: doi so phien ban o 3 cho — version.py, VERSION.txt
 ; (o goc repo) va #define MyAppVersion ben duoi (test
 ; test_updater_v11.py chi kiem tra 2 cho dau; cho nay phai doi
 ; tay, xem TEST_REPORT_v11.md).
 #define MyAppName "Camera AI"
-#define MyAppVersion "19.0.0"
+#define MyAppVersion "20.0.0"
 #define MyAppPublisher "Camera AI"
 #define MyAppExeName "CameraAI.exe"
 
@@ -40,7 +40,7 @@ WizardStyle=modern
 PrivilegesRequired=admin
 ; Windows 10 tro len (app dung Python 3.11).
 MinVersion=10.0
-; Hien "Camera AI 19.0.0" o Add/Remove Programs.
+; Hien "Camera AI 20.0.0" o Add/Remove Programs.
 VersionInfoVersion={#MyAppVersion}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 ; v13: icon app (hien o Add/Remove Programs + shortcut) va anh
