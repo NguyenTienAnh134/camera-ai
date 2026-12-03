@@ -98,14 +98,17 @@ class TestCheckForUpdate(unittest.TestCase):
 class TestVersionAgreement(unittest.TestCase):
     def test_current_version_matches_version_py(self):
         self.assertEqual(updater.current_version(), version.VERSION)
-        self.assertEqual(version.VERSION, "11.0.0")
+        # Phien ban hien tai phai la semver hop le (doi theo tung vong,
+        # khong cung so co dinh o day).
+        self.assertEqual(len(updater.parse_version(version.VERSION)), 3)
 
     def test_version_txt_agrees_with_version_py(self):
         with open(os.path.join(ROOT, "VERSION.txt"),
                   encoding="utf-8") as f:
             txt = f.read().strip()
         self.assertEqual(txt, version.VERSION)
-        self.assertEqual(updater.parse_version(txt), (11, 0, 0))
+        self.assertEqual(updater.parse_version(txt),
+                         updater.parse_version(version.VERSION))
 
     def test_iss_version_agrees(self):
         # Script Inno Setup phai cung so phien ban (doi tay khi
