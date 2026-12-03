@@ -288,9 +288,10 @@ class TestAppV15Markers(unittest.TestCase):
     def test_app_trigger_alert_takes_track_id(self):
         src = self._read("app.py")
         # v16: _trigger_alert them tham so count=False cho bao test
-        # (khong dem vao hoat dong ngay) — chu ky 2 dong.
+        # (khong dem vao hoat dong ngay); v17: them voice_path cho
+        # clip am thanh gui kem — chu ky 3 dong.
         self.assertIn("def _trigger_alert(self, kind, text, frame, track_id=None,\n"
-                      "                       count=True):",
+                      "                       count=True, voice_path=None):",
                       src)
         self.assertIn("def _trigger_urgent(self, frame, fall_seconds, state_obj=None,\n                        name=\"\", track_id=None)",
                       src)
