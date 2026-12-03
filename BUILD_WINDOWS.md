@@ -1,41 +1,82 @@
 # Đóng gói và thương mại hoá — Camera AI (Windows)
 
-## 1. Đóng gói thành file .exe (PyInstaller)
+## 1. Đóng gói thành file .exe + bộ cài đặt (v11)
 
 Trên máy Windows đã cài Python 3.11 và chạy được `python app.py`:
+
+### Bước 1 — Build file .exe bằng PyInstaller (dùng file spec)
 
 ```cmd
 venv\Scripts\activate
 pip install pyinstaller
-pyinstaller --onefile --windowed --name "CameraAI" app.py
+pyinstaller CameraAI.spec
 ```
 
-**v5 — build kèm CustomTkinter (giao diện mới):**
+Dùng file `CameraAI.spec` ở gốc repo (đừng dùng lệnh `pyinstaller app.py`
+trực tiếp nữa — spec đã gom đủ `collect-all` cho CustomTkinter /
+MediaPipe / Ultralytics và loại TensorFlow ra, xem ghi chú đầu file
+spec). Kết quả: `dist\CameraAI.exe` (1 file duy nhất, vài trăm MB vì
+kèm Python + Torch + YOLO, đây là bình thường với app AI Python).
 
-```cmd
-pyinstaller --onefile --windowed --name "CameraAI" --collect-all customtkinter app.py
-```
+**v5 — build kèm CustomTkinter (giao diện mới):** spec đã có
+`collect-all customtkinter`. Nếu thiếu, app chạy từ source vẫn đẹp
+nhưng `.exe` sẽ lỗi hoặc tự về giao diện ttk cũ. Kiểm tra `.exe` trên
+**máy không có Python và không có CustomTkinter**: giao diện
+CustomTkinter phải hiện đúng (không về ttk, không lỗi thiếu file).
+Nếu máy đó không cài được CustomTkinter thì app vẫn chạy bằng fallback
+ttk — tính năng không đổi, chỉ kém đẹp hơn. Xem `TEST_REPORT_v5.md`
+mục “cần test trên Windows”.
 
-CustomTkinter cần file theme JSON + asset đi kèm trong `.exe`. Nếu thiếu
-`--collect-all customtkinter`, app chạy từ source vẫn đẹp nhưng `.exe`
-sẽ lỗi hoặc tự về giao diện ttk cũ. Kiểm tra `.exe` trên **máy không có
-Python và không có CustomTkinter**: giao diện CustomTkinter phải hiện
-đúng (không về ttk, không lỗi thiếu file). Nếu máy đó không cài được
-CustomTkinter thì app vẫn chạy bằng fallback ttk — tính năng không đổi,
-chỉ kém đẹp hơn. Xem `TEST_REPORT_v5.md` mục “cần test trên Windows”.
+Giải thích các cờ trong spec:
+- onefile: gom thành 1 file `.exe` duy nhất, dễ gửi cho khách.
+- console=False: không hiện cửa sổ đen khi chạy app.
+- name `CameraAI`: tên file exe.
+- excludes TensorFlow: YAMNet (phát hiện tiếng khóc) là tùy chọn, mặc
+  định TẮT, không đóng gói vào `.exe` (nặng hàng trăm MB). Ai muốn bật
+  âm thanh thì cài thêm `tensorflow-hub` + `sounddevice` rồi chạy
+  `app.py` từ source (xem requirements.txt).
 
-Giải thích các cờ:
-- `--onefile`: gom thành 1 file `.exe` duy nhất, dễ gửi cho khách.
-- `--windowed`: không hiện cửa sổ đen (console) khi chạy app.
-- `--name "CameraAI"`: tên file exe.
+### Bước 2 — Đóng gói thành bộ cài đặt bằng Inno Setup
 
-Kết quả: `dist\CameraAI.exe` (vài trăm MB vì kèm Python + Torch + YOLO,
-đây là bình thường với app AI Python).
+1. Cài **Inno Setup 6** (miễn phí, jrsoftware.org/isdl.php).
+2. Kiểm tra thư mục gốc có đủ 2 file: `dist\CameraAI.exe` (vừa build
+   ở bước 1) và `yolov8n.pt` (~6 MB, model YOLO — nếu thiếu, app sẽ
+   tự tải về lần đầu chạy, cần mạng).
+3. Mở `installer\CameraAI.iss` bằng Inno Setup Compiler rồi bấm
+   Build (hoặc chạy lệnh):
+   ```cmd
+   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss
+   ```
+4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-11.0.0.exe`.
+
+Bộ cài đặt sẽ:
+- Cài app vào `C:\Program Files\CameraAI` (hoặc thư mục user chọn),
+  tạo shortcut ở Start Menu, tùy chọn shortcut Desktop và tùy chọn
+  “Mở Camera AI cùng Windows”.
+- **Giữ lại dữ liệu của user khi gỡ cài đặt:** `config.json` (chứa
+  token Telegram + vùng an toàn) và thư mục `alerts/` (ảnh/video
+  cảnh báo) KHÔNG bị xóa khi gỡ. Muốn xóa sạch hoàn toàn thì xóa
+  tay thư mục `C:\Program Files\CameraAI` sau khi gỡ.
+
+### Bước 3 — Test bộ cài đặt trước khi gửi cho khách
+
+1. Chạy `CameraAI-Setup-11.0.0.exe` trên **một máy Windows khác chưa
+   cài Python** (tốt nhất là máy ảo hoặc máy của người nhà).
+2. Mở app từ Start Menu, kiểm tra: giao diện CustomTkinter hiện đúng,
+   bấm MỞ CAMERA mở được webcam, vẽ vùng an toàn được, cảnh báo
+   Telegram tới điện thoại, nút “Kiểm tra cập nhật” trong mục Bản
+   quyền báo đúng phiên bản.
+3. Khởi động lại máy, kiểm tra app có tự mở cùng Windows không (nếu
+   đã tích chọn lúc cài đặt).
+4. Gỡ cài đặt từ Settings → Apps, kiểm tra `config.json` và thư mục
+   `alerts/` vẫn còn trong `C:\Program Files\CameraAI` (đúng thiết kế
+   v11 — dữ liệu user không bị mất khi gỡ).
 
 **Lưu ý quan trọng khi đóng gói:**
 - File `yolov8n.pt` (~6 MB) phải đi kèm, hoặc app sẽ tự tải lần đầu chạy
-  (cần mạng). Nên để file `.pt` cùng thư mục với `.exe`, hoặc dùng
-  `--add-data "yolov8n.pt;."` khi build.
+  (cần mạng). Bộ cài đặt v11 đã copy file này cạnh `.exe` (xem
+  `installer/CameraAI.iss`); nếu build tay thì dùng
+  `--add-data "yolov8n.pt;."`.
 - File `camera_ai_core.py`, `telegram_alert.py`, `license.py` phải nằm cùng
   thư mục với `app.py` khi build (PyInstaller tự gom vì `app.py` import chúng).
 - **v3, thêm `--hidden-import` nếu PyInstaller báo thiếu:** `mediapipe`
@@ -51,6 +92,11 @@ Kết quả: `dist\CameraAI.exe` (vài trăm MB vì kèm Python + Torch + YOLO,
   khách cần cài Microsoft Visual C++ Redistributable x64 trước.
 - Ký số (code signing) cho `.exe` nếu muốn Windows SmartScreen không cảnh
   báo — cần chứng chỉ ký số, có phí hàng năm, làm sau khi bán được.
+- **Khi ra bản mới:** đổi số phiên bản ở 3 chỗ — `version.py`,
+  `VERSION.txt` (gốc repo) và `#define MyAppVersion` trong
+  `installer/CameraAI.iss` — rồi build lại `.exe` + bộ cài đặt.
+  App sẽ tự báo có bản mới cho user đang dùng bản cũ (v11, xem
+  `updater.py`).
 
 ## 2. Trước khi bán — checklist
 

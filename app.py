@@ -20,6 +20,7 @@ import os
 import queue
 import threading
 import time
+import webbrowser
 from datetime import datetime
 
 import tkinter as tk
@@ -85,6 +86,17 @@ try:
     import cameras as cameras_mod
 except Exception:
     cameras_mod = None
+
+# v11: phien ban + kiem tra ban moi (thuan tuy, khong can Tkinter).
+try:
+    import version as version_mod
+except Exception:
+    version_mod = None
+
+try:
+    import updater as updater_mod
+except Exception:
+    updater_mod = None
 
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
@@ -173,6 +185,12 @@ DEFAULT_CONFIG = {
     # co ten / loai / nguon / bat-tat / vung an toan / vung giuong
     # rieng (xem cameras.py). Mac dinh 1 camera USB nhu cu.
     "cameras": None,
+    # --- v11: kiem tra ban moi (xem updater.py) ---
+    # Tu kiem tra 1 lan / ngay (luong rieng, khong chan UI). Chi
+    # hien banner dan toi GitHub, KHONG tu tai / tu cai.
+    # last_update_check_date: ngay YYYY-MM-DD da kiem tra gan nhat.
+    "update_check_enabled": True,
+    "last_update_check_date": "",
 }
 
 THEMES = {
@@ -282,6 +300,9 @@ def load_config():
     except Exception:
         cfg["digest_hour"] = 21
     cfg["last_digest_date"] = str(cfg.get("last_digest_date") or "")
+    # v11: kiem tra ban moi - chi giu gia tri hop le.
+    cfg["update_check_enabled"] = bool(cfg.get("update_check_enabled", True))
+    cfg["last_update_check_date"] = str(cfg.get("last_update_check_date") or "")
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -393,6 +414,9 @@ class CameraApp:
         self._eff_inactivity = 300.0
         self._eff_out = 5.0
         self.license_text = tk.StringVar(value="")
+        # v11: hien phien ban o header (canh pill dung thu).
+        self.version_text = tk.StringVar(
+            value="v" + (version_mod.VERSION if version_mod is not None else "?"))
         # --- v5 ---
         self.telegram_text = tk.StringVar(value="Telegram: ○ Chưa cấu hình")
         self.night_badge_text = tk.StringVar(value="")
@@ -421,6 +445,10 @@ class CameraApp:
         self.btn_digest = None
         self.btn_digest_ctrl = None
         self._digest_buttons = []
+        # v11: kiem tra ban moi (1 lan / ngay, luong rieng).
+        self._update_checking = False
+        self._update_latest = None
+        self._update_banner_visible = False
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -434,6 +462,9 @@ class CameraApp:
         self._update_license_label()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
+        # v11: kiem tra ban moi 1 lan / ngay, bat dau sau 5 giay
+        # (luong rieng, khong chan UI — xem _auto_update_check).
+        self.root.after(5000, self._auto_update_check)
         # v7.1: KHONG tu mo wizard hieu chinh nua (v6: after(600) mo
         # cua so 720x640 che mat cua so chinh, user tuong khong co
         # nut mo camera). Thay bang nhac nho mau vang o the Dieu
@@ -486,6 +517,7 @@ class CameraApp:
         self.history_list.configure(bg=t["list_bg"], fg=t["text"])
         self.status_pill.configure(bg=t["pill_bg"], fg=t["text"])
         self.license_pill.configure(bg=t["pill_bg"], fg=t["text"])
+        self.version_label.configure(bg=t["pill_bg"], fg=t["text"])
         self._refresh_status_pill()
 
     def _toggle_theme(self):
@@ -534,6 +566,10 @@ class CameraApp:
         self.license_pill = tk.Label(header, textvariable=self.license_text,
                                      font=("Segoe UI", 10, "bold"), padx=10, pady=5)
         self.license_pill.pack(side="right", padx=(8, 0))
+        # v11: hien phien ban canh pill dung thu (vd "v11.0.0").
+        self.version_label = tk.Label(header, textvariable=self.version_text,
+                                      font=("Segoe UI", 10, "bold"), padx=8, pady=5)
+        self.version_label.pack(side="right", padx=(8, 0))
         self.theme_btn = ui_kit.make_button(
             header, text="🌙 Giao diện: Tối" if self.theme_name == "dark" else "☀️ Giao diện: Sáng",
             kind="secondary", command=self._toggle_theme, height=36)
@@ -558,6 +594,13 @@ class CameraApp:
             left, text="", font=("Segoe UI", 12, "bold"),
             bg=RED, fg="white", padx=10, pady=8, wraplength=900,
             justify="left")
+        # v11: banner vang bao co ban moi (an mac dinh). Bam vao thi
+        # mo trang GitHub tren trinh duyet; app KHONG tu tai / tu cai.
+        self.update_banner = tk.Label(
+            left, text="", font=("Segoe UI", 12, "bold"),
+            bg=ui_kit.AMBER_BG, fg=ui_kit.AMBER_TEXT, padx=10, pady=8,
+            wraplength=900, justify="left", cursor="hand2")
+        self.update_banner.bind("<Button-1>", lambda e: self._open_update_page())
         # v10: thanh chuyen camera (tren video): 1 nut / camera +
         # nut "＋ Thêm camera". Nut camera dang chon mau xanh.
         # Nut gon (cao 32 px) de tiet kiem cho doc cho video.
@@ -599,7 +642,11 @@ class CameraApp:
         status_row.pack(fill="x", pady=6)
         self.status_pill = tk.Label(status_row,
                                     textvariable=self.status_text,
-                                    font=("Segoe UI", 14, "bold"), padx=14, pady=10)
+                                    font=("Segoe UI", 14, "bold"), padx=14, pady=10,
+                                    # v11: gioi han rong pill (text dai se
+                                    # xuong dong thay vi lam hang trang thai
+                                    # xin rong hon cot trai — xem _set_status).
+                                    wraplength=300)
         self.status_pill.pack(side="left")
         ttk.Label(status_row, textvariable=self.fps_text, style="TLabel").pack(
             side="left", padx=10)
@@ -607,7 +654,9 @@ class CameraApp:
         self._hint_label = ttk.Label(
             status_row,
             text="Đặt camera cách 2-3m, thấy toàn thân. Kéo chuột trên video để vẽ vùng an toàn.",
-            style="Sub.TLabel")
+            style="Sub.TLabel",
+            # v11: gioi han rong cau huong dan (xu ly cung ly do nhu pill).
+            wraplength=420)
         self._hint_label.pack(side="left", padx=10)
         self._hint_visible = True
 
@@ -814,6 +863,18 @@ class CameraApp:
             fill="x", padx=12, pady=4)
         ui_kit.make_label(
             lic_body, text="Dùng thử 7 ngày từ lần chạy đầu. Mã demo bắt đầu bằng CAMERA-AI-.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 4))
+        # v11: kiem tra ban moi bang tay (tu dong kiem tra 1 lan /
+        # ngay luc mo app; chi hien banner dan toi GitHub, app
+        # KHONG tu tai / tu cai).
+        ui_kit.make_button(lic_body, text="🔄  Kiểm tra cập nhật", kind="secondary",
+                           command=self.check_update_now).pack(
+            fill="x", padx=12, pady=4)
+        _ver = version_mod.VERSION if version_mod is not None else "?"
+        self.update_status_text = tk.StringVar(
+            value=f"Phiên bản hiện tại: v{_ver}")
+        ui_kit.make_label(
+            lic_body, textvariable=self.update_status_text,
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
         audio_body = self._collapsible(right, "Âm thanh")
@@ -861,6 +922,10 @@ class CameraApp:
             banner_h = 0
             if self._health_banner_visible:
                 banner_h = self.health_banner.winfo_reqheight() + 8
+            # v11: banner vang bao co ban moi cung chiem cho doc.
+            update_h = 0
+            if getattr(self, "_update_banner_visible", False):
+                update_h = self.update_banner.winfo_reqheight() + 8
             # Chieu cao co dinh (khong tinh video + Lich su): thanh
             # chuyen camera (nut 32 px + pady 4) + nut MO CAMERA
             # (pady 6) + trang thai (pady 6+6) + 3 chip (pady 2) +
@@ -872,6 +937,7 @@ class CameraApp:
                 cam_bar_h = self._cam_bar.winfo_reqheight() + 4
             fixed = (
                 banner_h
+                + update_h
                 + cam_bar_h
                 + self.btn_start_big.winfo_reqheight() + 6
                 + self._status_row.winfo_reqheight() + 12
@@ -1215,7 +1281,14 @@ class CameraApp:
 
     def _set_status(self, text, is_alert=False):
         self.last_status = text
-        self.status_text.set(text)
+        # v11: cat ngan text HIEN THI (banner do + log giu ban day du).
+        # Pill dai lam hang trang thai xin rong hon cot trai, packer
+        # se bo cot phai lai de nhuong cho (tai hien o smoke v11:
+        # loi mo camera dai lam cot phai co tu 376 xuong 233 px,
+        # nhan vang trong the Dieu khien bi cat trai). wraplength
+        # o pill + hint chan hang xin qua rong.
+        shown = text if len(text) <= 80 else text[:77] + "..."
+        self.status_text.set(shown)
         self._refresh_status_pill()
         # v5: cau huong dan chi hien khi chua chay; dang giam sat thi
         # an di de trang thai la thu to nhat tren man hinh.
@@ -1403,6 +1476,117 @@ class CameraApp:
             self.log(f"Đã gửi báo cáo ngày {day} qua Telegram")
         else:
             self.log("Gửi báo cáo ngày thất bại (kiểm tra Token / Chat ID và mạng)")
+
+    # ---------- v11: kiem tra ban moi (xem updater.py) ----------
+    # Chi hien banner dan toi GitHub, KHONG tu tai / tu cai.
+    def _show_update_banner(self, latest):
+        """Hien banner vang tren video: co ban moi v<latest>.
+        Goi tu luong UI (qua root.after), khong goi tu thread."""
+        try:
+            self._update_latest = latest
+            self.update_banner.configure(
+                text=f"⬆  Có bản mới Camera AI v{latest} — "
+                     "bấm vào đây để xem trên GitHub (không tự tải / cài).")
+            if not self._update_banner_visible:
+                self.update_banner.pack(fill="x", pady=(0, 8),
+                                        before=self._video_card)
+                self._update_banner_visible = True
+                # v9: banner chiem them cho doc -> tinh lai video.
+                self.root.after_idle(self._fit_video_height)
+        except Exception:
+            pass
+
+    def _hide_update_banner(self):
+        try:
+            if self._update_banner_visible:
+                self.update_banner.pack_forget()
+                self._update_banner_visible = False
+                self.root.after_idle(self._fit_video_height)
+        except Exception:
+            pass
+
+    def _open_update_page(self):
+        """Bam vao banner cap nhat: mo trang GitHub tren trinh
+        duyet de user tu xem / tai ban moi."""
+        url = (updater_mod.REPO_URL if updater_mod is not None
+               else "https://github.com/NguyenTienAnh134/camera-ai")
+        try:
+            webbrowser.open(url)
+        except Exception as e:
+            log.warning("Khong mo duoc trinh duyet: %s", e)
+        self.log(f"Đã mở trang GitHub để xem bản mới: {url}")
+
+    def _auto_update_check(self):
+        """Tu dong kiem tra 1 lan / ngay (goi 1 lan sau khi mo app
+        5 giay). Loi mang thi bo qua, mai kiem tra lai."""
+        if not self.config.get("update_check_enabled", True):
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.config.get("last_update_check_date", "") == today:
+            return  # hom nay da kiem tra roi
+        self._check_update_async(manual=False)
+
+    def check_update_now(self):
+        """Nut 'Kiem tra cap nhat' (muc Ban quyen): kiem tra ngay,
+        bao ket qua bang hop thoai (user tu bam nen hop thoai duoc)."""
+        if updater_mod is None:
+            messagebox.showerror("Lỗi", "Thiếu module updater.py trong thư mục app.")
+            return
+        if self._update_checking:
+            return
+        self._check_update_async(manual=True)
+
+    def _check_update_async(self, manual=False):
+        """Chay kiem tra o thread rieng (khong dong UI luc cho
+        mang); ket qua ve luong UI qua _update_check_done."""
+        if updater_mod is None or self._update_checking:
+            return
+        self._update_checking = True
+
+        def _run():
+            try:
+                available, latest, url = updater_mod.check_for_update(
+                    updater_mod.current_version())
+            except Exception as e:
+                log.warning("Loi kiem tra cap nhat: %s", e)
+                available, latest, url = False, None, None
+            self.root.after(
+                0, lambda: self._update_check_done(available, latest, url, manual))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _update_check_done(self, available, latest, url, manual):
+        """Chay o luong UI sau khi kiem tra xong: ghi ngay da kiem
+        tra (du co ban moi hay khong), hien/an banner, bao user
+        neu la kiem tra bang tay."""
+        self._update_checking = False
+        today = datetime.now().strftime("%Y-%m-%d")
+        self.config["last_update_check_date"] = today
+        try:
+            save_config(self.config)
+        except Exception as e:
+            log.warning("Loi luu last_update_check_date: %s", e)
+        cur = updater_mod.current_version() if updater_mod is not None else "?"
+        if available and latest:
+            self._show_update_banner(latest)
+            self.log(f"Có bản mới Camera AI v{latest} — xem trên GitHub")
+            if manual:
+                messagebox.showinfo(
+                    "Có bản mới",
+                    f"Đã có Camera AI v{latest} (bạn đang dùng v{cur}).\n"
+                    "Bấm vào banner vàng trên video để xem trên GitHub.")
+        else:
+            self._hide_update_banner()
+            if latest:
+                try:
+                    self.update_status_text.set(
+                        f"Phiên bản hiện tại: v{cur} (mới nhất, kiểm tra {today})")
+                except Exception:
+                    pass
+            if manual:
+                messagebox.showinfo(
+                    "Kiểm tra cập nhật",
+                    f"Bạn đang dùng bản mới nhất (v{cur}).")
 
     # ---------- v6: wizard hieu chinh camera (1 phut, bo qua duoc) ----------
     # Luong: buoc 1 dung thang 10 giay (do tam + chieu cao hop) ->
@@ -2914,7 +3098,16 @@ class CameraApp:
                 self._set_status(text, is_alert)
             elif kind == "error":
                 _, msg = item
-                messagebox.showerror("Loi", msg)
+                # v11: KHONG dung hop thoai modal nua. Hop thoai chan
+                # ca luong UI: loi mo camera luc khoi dong / mo lai
+                # tu dong (khong ai bam nut) cung bat user phai bam
+                # OK moi chay tiep, script tu dong bi ket. Thay bang
+                # banner do + trang thai do + log (khong chan).
+                # Hop thoai chi con o loi dong bo trong start()
+                # (thieu thu vien / het han dung thu) khi user vua
+                # bam nut Mo camera.
+                self._show_health_banner("⚠️ " + msg)
+                self._set_status("Lỗi: " + msg, True)
                 self.log(msg)
         # v5: cap nhat 3 chip dem nguoc + badge ban dem (ke ca timers_text).
         try:

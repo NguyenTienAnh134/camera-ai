@@ -51,6 +51,7 @@
   "inactivity_time": 300.0,
   "license_key": "",
   "last_digest_date": "",
+  "last_update_check_date": "",
   "long_lying_time": 90.0,
   "missing_zone_time": 10.0,
   "night_end": 5,
@@ -69,5 +70,6 @@
   "telegram_chat_id": "PASTE_TELEGRAM_CHAT_ID_HERE",
   "telegram_token": "PASTE_TELEGRAM_BOT_TOKEN_HERE",
   "test_mode": false,
-  "theme": "light"
+  "theme": "light",
+  "update_check_enabled": true
 }
