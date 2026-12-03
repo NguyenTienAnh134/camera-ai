@@ -377,11 +377,13 @@ class TestAppV14Markers(unittest.TestCase):
         self.assertIs(cfg.get("night_enhance"), True)
 
     def test_version_14_everywhere(self):
+        # Ten test giu nguyen tu v14; noi dung doi theo phien ban
+        # hien tai (khong cung so co dinh — xem TEST_REPORT_v15.md).
         import version
-        self.assertEqual(version.VERSION, "14.0.0")
-        self.assertEqual(self._read("VERSION.txt").strip(), "14.0.0")
+        self.assertEqual(self._read("VERSION.txt").strip(),
+                         version.VERSION)
         iss = self._read(os.path.join("installer", "CameraAI.iss"))
-        self.assertIn('#define MyAppVersion "14.0.0"', iss)
+        self.assertIn(f'#define MyAppVersion "{version.VERSION}"', iss)
 
     def test_split_person_animal(self):
         mod = _load_app()
