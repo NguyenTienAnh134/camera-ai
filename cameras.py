@@ -25,6 +25,47 @@ DEFAULT_SAFE_ZONE = [0.15, 0.20, 0.85, 0.95]
 DEFAULT_CAMERA_NAME = "Camera 1"
 
 
+def _clean_chat_id(value):
+    """Chat Telegram rieng cua camera (v23): chi so (co the am
+    cho nhom, vd -1001234567890). Rong / khong phai so -> '' (dung
+    chat chinh). Khong bao gio raise."""
+    try:
+        text = str(value or "").strip()
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    if text.startswith("-"):
+        digits = text[1:]
+    else:
+        digits = text
+    if digits and digits.isdigit():
+        return text
+    return ""
+
+
+def is_valid_chat_id(text):
+    """Hop le de nhap o hop thoai them camera (v23): rong (dung
+    chat chinh) hoac so nguyen (co the am cho nhom)."""
+    try:
+        text = str(text or "").strip()
+    except Exception:
+        return False
+    if not text:
+        return True
+    if text.startswith("-"):
+        text = text[1:]
+    return bool(text) and text.isdigit()
+
+
+def camera_chat_id(camera):
+    """Chat Telegram rieng cua 1 camera, '' neu khong dat."""
+    try:
+        return _clean_chat_id((camera or {}).get("telegram_chat_id"))
+    except Exception:
+        return ""
+
+
 def _clean_zone(value):
     """Vung an toan chu nhat: 4 so 0-1, sai thi ve mac dinh."""
     try:
@@ -108,6 +149,10 @@ def parse_camera(entry, index=0):
         "type": cam_type,
         "source": source,
         "enabled": bool(entry.get("enabled", True)),
+        # v23: chat Telegram rieng (rong = dung chat chinh).
+        # Muc cu khong co khoa nay -> _clean_chat_id tra ''.
+        "telegram_chat_id": _clean_chat_id(
+            entry.get("telegram_chat_id")),
         "safe_zone": _clean_zone(entry.get("safe_zone")),
         "safe_zone_polygon": _clean_polygon(
             entry.get("safe_zone_polygon")),
@@ -124,6 +169,7 @@ def migrate_legacy_config(cfg):
         "type": "usb",
         "source": 0,
         "enabled": True,
+        "telegram_chat_id": "",
         "safe_zone": _clean_zone(cfg.get("safe_zone")),
         "safe_zone_polygon": _clean_polygon(
             cfg.get("safe_zone_polygon")),

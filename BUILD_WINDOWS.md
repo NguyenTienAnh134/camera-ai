@@ -47,7 +47,7 @@ Giải thích các cờ trong spec:
    ```cmd
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss
    ```
-4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-22.0.0.exe`.
+4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-23.0.0.exe`.
 
 **v13 — icon app:** bộ cài đặt đã có icon riêng (`assets/icon.ico`,
 ảnh trái wizard `assets/wizard.bmp`). Script `.iss` tự copy
@@ -67,7 +67,7 @@ Bộ cài đặt sẽ:
 
 ### Bước 3 — Test bộ cài đặt trước khi gửi cho khách
 
-1. Chạy `CameraAI-Setup-22.0.0.exe` trên **một máy Windows khác chưa
+1. Chạy `CameraAI-Setup-23.0.0.exe` trên **một máy Windows khác chưa
    cài Python** (tốt nhất là máy ảo hoặc máy của người nhà).
 2. Mở app từ Start Menu, kiểm tra: giao diện CustomTkinter hiện đúng,
    bấm MỞ CAMERA mở được webcam, vẽ vùng an toàn được, cảnh báo

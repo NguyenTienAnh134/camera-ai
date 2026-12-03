@@ -330,6 +330,16 @@ DEFAULT_CONFIG = {
     "adaptive_fps": True,
     "fps_low_threshold": 5,
     "fps_high_threshold": 12,
+    # --- v23: dinh tuyen canh bao theo camera + checklist lan dau ---
+    # setup_done: 4 buoc lan dau (camera mo duoc / Telegram ket noi /
+    # ve vung an toan / chay hieu chinh). Tinh tu trang thai that khi
+    # co the (Telegram / vung / hieu chinh — xem compute_setup_done);
+    # rieng "camera" chi nho duoc khi da mo thanh cong 1 lan.
+    # setup_checklist_hidden: user an the checklist bang nut An (hoac
+    # tu an khi du 4 buoc); mo lai o muc Cai dat.
+    "setup_done": {"camera": False, "telegram": False,
+                   "zone": False, "calibration": False},
+    "setup_checklist_hidden": False,
 }
 
 THEMES = {
@@ -555,6 +565,12 @@ def load_config():
         _hi = 12
     cfg["fps_high_threshold"] = max(
         cfg["fps_low_threshold"] + 1, min(60, _hi))
+    # v23: checklist lan dau — setup_done du 4 khoa bool (config
+    # cu khong co thi ve False het, roi tinh lai tu trang thai
+    # that o _refresh_setup_checklist); hidden la bool.
+    cfg["setup_done"] = normalize_setup_done(cfg.get("setup_done"))
+    cfg["setup_checklist_hidden"] = bool(
+        cfg.get("setup_checklist_hidden", False))
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -566,6 +582,7 @@ def load_config():
             "enabled": True, "safe_zone": list(cfg["safe_zone"]),
             "safe_zone_polygon": list(cfg.get("safe_zone_polygon", [])),
             "bed_zone": list(cfg.get("bed_zone", [])),
+            "telegram_chat_id": "",
         }]
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
@@ -579,6 +596,58 @@ def load_config():
 def save_config(cfg):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+# ---------- v23: checklist lan dau (bat dau su dung) ----------
+# 4 buoc: (1) mo camera thanh cong, (2) ket noi Telegram,
+# (3) ve vung an toan, (4) chay hieu chinh camera. Tinh tu trang
+# thai that khi co the (Telegram / vung / hieu chinh); rieng buoc
+# camera chi nho duoc qua co da mo thanh cong 1 lan (luu san vao
+# config["setup_done"]["camera"]).
+SETUP_STEPS = ("camera", "telegram", "zone", "calibration")
+SETUP_STEP_LABELS = {
+    "camera": "1. Mở camera thành công",
+    "telegram": "2. Kết nối Telegram",
+    "zone": "3. Vẽ vùng an toàn",
+    "calibration": "4. Chạy hiệu chỉnh camera",
+}
+
+
+def normalize_setup_done(value):
+    """Chuan hoa dict setup_done: du 4 khoa bool, sai/thieu -> False.
+    Ham thuan tuy, test duoc headless."""
+    out = {k: False for k in SETUP_STEPS}
+    if isinstance(value, dict):
+        for k in SETUP_STEPS:
+            out[k] = bool(value.get(k, False))
+    return out
+
+
+def compute_setup_done(config, camera=None):
+    """Tinh 4 buoc checklist tu trang thai that (v23, thuan tuy):
+    - camera: chi doc co da luu (mo thanh cong 1 lan).
+    - telegram: da co token + chat_id.
+    - zone: vung cua camera khac mac dinh, hoac co polygon / vung
+      giuong (tinh ca khoa toan cuc de tuong thich camera 1 cu).
+    - calibration: da chay wizard hieu chinh xong (bo qua khong
+      tinh — user an the bang nut An neu khong muon chay)."""
+    cfg = config or {}
+    done = normalize_setup_done(cfg.get("setup_done"))
+    done["telegram"] = bool(cfg.get("telegram_token")
+                            and cfg.get("telegram_chat_id"))
+    cam = camera or {}
+    zone = cam.get("safe_zone", cfg.get("safe_zone", []))
+    try:
+        zone = [float(x) for x in zone]
+    except Exception:
+        zone = []
+    default_zone = list(DEFAULT_CONFIG["safe_zone"])
+    done["zone"] = bool(
+        (zone and zone != default_zone)
+        or cam.get("safe_zone_polygon") or cfg.get("safe_zone_polygon")
+        or cam.get("bed_zone") or cfg.get("bed_zone"))
+    done["calibration"] = bool(cfg.get("calibration_done", False))
+    return done
 
 
 def _asset_path(name):
@@ -628,6 +697,18 @@ class CameraApp:
         self.theme = THEMES[self.theme_name]
 
         self.running = False
+        # v23: checklist lan dau — _camera_opened_once: luong worker
+        # dat True khi mo camera thanh cong lan dau (luong UI doc
+        # o _refresh_setup_checklist); _last_setup_check: moc 1 giay
+        # cua _poll_display; _setup_card*: the checklist o dau cot
+        # phai (+ anchor de pack lai dung vi tri sau khi an).
+        self._camera_opened_once = False
+        self._last_setup_check = 0.0
+        self._setup_card = None
+        self._setup_card_visible = False
+        self._setup_force_show = False
+        self._setup_row_vars = {}
+        self._setup_card_anchor = None
         # v18: khay he thong — _tray: TrayController (None neu chua
         # tao / thieu pystray); _tray_hidden: cua so dang an xuong
         # khay; _quitting: dang thoat that (menu khay "Thoat");
@@ -1146,9 +1227,35 @@ class CameraApp:
         right = ui_kit.make_scroll(body, width=360)
         right.pack(side="right", fill="y")
 
+        # v23: the checklist lan dau — hien o DAU cot phai cho den
+        # khi du 4 buoc. KHONG chan cua so chinh, khong tu mo nhu
+        # wizard o v6 (chi la 1 the, an bang nut An / tu an khi du
+        # 4 buoc, mo lai o muc Cai dat).
+        self._setup_card = self._card(right)
+        self._setup_card.pack(fill="x", pady=(0, 10))
+        self._setup_card_visible = True
+        ui_kit.make_label(self._setup_card, text="✅ Bắt đầu sử dụng",
+                          kind="section").pack(anchor="w", padx=12, pady=(10, 2))
+        ui_kit.make_label(
+            self._setup_card,
+            text="Làm 4 bước sau để app trông nom tốt nhất:",
+            kind="muted").pack(anchor="w", padx=12, pady=2)
+        self._setup_row_vars = {}
+        for _step in SETUP_STEPS:
+            _var = tk.StringVar(value=f"⬜  {SETUP_STEP_LABELS[_step]}")
+            ui_kit.make_label(self._setup_card, textvariable=_var,
+                              kind="body").pack(anchor="w", padx=12, pady=1)
+            self._setup_row_vars[_step] = _var
+        ui_kit.make_button(self._setup_card, text="Ẩn", kind="secondary",
+                           command=self._hide_setup_card).pack(
+            fill="x", padx=12, pady=(6, 10))
+
         # Dieu khien — luon hien. Chi 2 nut mau day: Bat dau (xanh) / Dung (do).
         ctrl = self._card(right)
         ctrl.pack(fill="x", pady=(0, 10))
+        # v23: neo de pack lai the checklist dung vi tri (tren the
+        # Dieu khien) sau khi user an roi bam "Hien lai checklist".
+        self._setup_card_anchor = ctrl
         ui_kit.make_label(ctrl, text="Điều khiển", kind="section").pack(
             anchor="w", padx=12, pady=(10, 2))
         # v7.1: nhac nho hieu chinh 1 lan (thay cho wizard tu mo o v6).
@@ -1374,6 +1481,12 @@ class CameraApp:
         ui_kit.make_button(backup_row, text="📥  Khôi phục cài đặt", kind="secondary",
                            command=self._restore_settings).pack(
             side="left", fill="x", expand=True, padx=(2, 0))
+        # v23: mo lai the checklist lan dau (sau khi an bang nut An
+        # hoac tu an khi du 4 buoc).
+        ui_kit.make_button(settings_body, text="✅  Hiện lại checklist bắt đầu sử dụng",
+                           kind="secondary",
+                           command=self._show_setup_card).pack(
+            fill="x", padx=12, pady=(4, 2))
         # v20: ghi chu ve sinh du lieu (so ngay dang luu + gioi
         # han giu lai; cap nhat trong _refresh_settings_entries
         # va _poll_display).
@@ -1486,6 +1599,10 @@ class CameraApp:
 
         self.refresh_history()
         self._update_telegram_label()
+        # v23: tinh ngay 4 buoc checklist lan dau (Telegram / vung /
+        # hieu chinh tinh tu trang thai that; camera chi khi da mo
+        # thanh cong 1 lan truoc do).
+        self._refresh_setup_checklist()
 
     # ---------- Video cao vua cua so — v9 ----------
     def _fit_banner_wraps(self):
@@ -3656,6 +3773,163 @@ class CameraApp:
         return cameras_mod.alert_prefix(
             self._selected_camera(), multi=len(self.cameras) > 1)
 
+    # ---------- v23: dinh tuyen canh bao theo camera ----------
+    def _camera_chat_id(self):
+        """Chat Telegram rieng cua camera dang chon, '' neu khong
+        dat (dung chat chinh)."""
+        if cameras_mod is None:
+            return ""
+        try:
+            return cameras_mod.camera_chat_id(self._selected_camera())
+        except Exception:
+            return ""
+
+    def _alert_chat_id(self):
+        """Chat nhan canh bao cua camera dang chon: chat rieng neu
+        co, khong thi None (= chat chinh cua telegram_alert)."""
+        chat = self._camera_chat_id()
+        return chat or None
+
+    def _send_to_escalation_chat(self, text, photo_path, kind,
+                                 track_id=None):
+        """v23: leo thang / bao KHAN phu — camera co chat rieng thi
+        gui ve chat do (nguoi phu trach phong do); khong thi gui
+        cho nguoi thu 2 (second_chat_id) nhu cu."""
+        if telegram_alert is None:
+            return
+        cam_chat = self._camera_chat_id()
+        if cam_chat:
+            telegram_alert.send_telegram_message(
+                text, kind=kind, chat_id=cam_chat, track_id=track_id)
+            if photo_path:
+                telegram_alert.send_telegram_photo(
+                    photo_path, caption=text, kind=kind,
+                    chat_id=cam_chat, track_id=track_id)
+            return
+        telegram_alert.send_to_second_chat(
+            text, photo_path, kind=kind, track_id=track_id)
+
+    # ---------- v23: checklist lan dau ----------
+    def _mark_setup_done(self, step):
+        """Danh dau 1 buoc checklist da xong (goi tu luong UI, vd
+        sau khi luong worker bao mo camera thanh cong) + luu config
+        + cap nhat the ngay. Buoc la thi bo qua, khong raise."""
+        if step not in SETUP_STEPS:
+            return
+        try:
+            done = normalize_setup_done(self.config.get("setup_done"))
+            if not done.get(step):
+                done[step] = True
+                self.config["setup_done"] = done
+                try:
+                    save_config(self.config)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            self._refresh_setup_checklist()
+        except Exception:
+            pass
+
+    def _hide_setup_card_widget(self):
+        """An the checklist khoi cot phai (khong doi config)."""
+        try:
+            if getattr(self, "_setup_card", None) is not None:
+                self._setup_card.pack_forget()
+        except Exception:
+            pass
+        self._setup_card_visible = False
+
+    def _show_setup_card_widget(self):
+        """Hien lai the checklist o dau cot phai (tren the Dieu
+        khien)."""
+        try:
+            if getattr(self, "_setup_card", None) is not None:
+                anchor = getattr(self, "_setup_card_anchor", None)
+                if anchor is not None:
+                    self._setup_card.pack(fill="x", pady=(0, 10),
+                                          before=anchor)
+                else:
+                    self._setup_card.pack(fill="x", pady=(0, 10))
+                self._setup_card_visible = True
+        except Exception:
+            pass
+
+    def _hide_setup_card(self):
+        """Nut An o the checklist — an the + luu hidden=True de lan
+        sau mo app khong hien lai (mo lai o muc Cai dat)."""
+        self._setup_force_show = False
+        self.config["setup_checklist_hidden"] = True
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+        self._hide_setup_card_widget()
+
+    def _show_setup_card(self):
+        """Nut 'Hien lai checklist' o muc Cai dat — hien lai the
+        (ke ca khi da du 4 buoc) de xem lai cac dau tick."""
+        self._setup_force_show = True
+        self.config["setup_checklist_hidden"] = False
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+        self._show_setup_card_widget()
+        try:
+            self._refresh_setup_checklist()
+        except Exception:
+            pass
+
+    def _refresh_setup_checklist(self):
+        """Cap nhat the checklist lan dau (v23). Goi 1 lan / giay
+        tu _poll_display + ngay khi mo app: tinh 4 buoc tu trang
+        thai that, cap nhat dau tick, luu config chi khi co thay
+        doi, tu an the khi du 4 buoc (tru khi user vua bam Hien
+        lai). Khong bao gio raise / chan UI."""
+        card = getattr(self, "_setup_card", None)
+        if card is None:
+            return
+        try:
+            done = compute_setup_done(self.config,
+                                      self._selected_camera())
+        except Exception:
+            return
+        # Buoc camera: luong worker dat co khi mo thanh cong lan dau.
+        if getattr(self, "_camera_opened_once", False):
+            done["camera"] = True
+        try:
+            stored = normalize_setup_done(self.config.get("setup_done"))
+            if stored != done:
+                self.config["setup_done"] = dict(done)
+                try:
+                    save_config(self.config)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for key, var in (getattr(self, "_setup_row_vars", {}) or {}).items():
+            try:
+                mark = "✅" if done.get(key) else "⬜"
+                var.set(f"{mark}  {SETUP_STEP_LABELS[key]}")
+            except Exception:
+                pass
+        all_done = all(done.values())
+        hidden = bool(self.config.get("setup_checklist_hidden", False))
+        force = bool(getattr(self, "_setup_force_show", False))
+        # Tu an khi du 4 buoc (tru khi user vua bam Hien lai de xem).
+        if all_done and not force and self._setup_card_visible:
+            self.config["setup_checklist_hidden"] = True
+            try:
+                save_config(self.config)
+            except Exception:
+                pass
+            self._hide_setup_card_widget()
+            return
+        if (not hidden or force) and not self._setup_card_visible:
+            self._show_setup_card_widget()
+
     def _new_cam_runtime(self):
         """Tao trang thai rieng cho camera dang chon: PersonTracker
         (v14: 1 DetectorState / nguoi) + AlertManager + dong ho +
@@ -3701,7 +3975,10 @@ class CameraApp:
             saver=self._save_photo, beeper=self._beep_if_enabled,
             escalation_sender=self._escalation_sender,
             escalation_minutes=float(
-                self.config.get("escalation_minutes", 5.0)))
+                self.config.get("escalation_minutes", 5.0)),
+            # v23: ack theo chat rieng cua camera dang chon
+            # (goi dong qua _alert_chat_id moi lan kiem tra).
+            chat_id=self._alert_chat_id)
         return {"tracker": tracker, "detector": _make_state(),
                 "manager": manager,
                 "last_alert_text": {}, "last_alert_photo": {},
@@ -3751,6 +4028,9 @@ class CameraApp:
         for i, cam in enumerate(self.cameras):
             name = str(cam.get("name", f"Camera {i + 1}"))
             label = name if cam.get("enabled", True) else f"{name} (tắt)"
+            # v23: 📨 danh dau camera co chat Telegram rieng.
+            if cameras_mod is not None and cameras_mod.camera_chat_id(cam):
+                label = f"📨 {label}"
             btn = ui_kit.make_button(
                 bar, text=label, height=32,
                 kind="confirm" if i == self._cam_index else "secondary",
@@ -3784,7 +4064,7 @@ class CameraApp:
         editing = self.cameras[index] if index is not None else None
         win = ui_kit.make_toplevel(self.root)
         win.title("Sửa camera" if editing else "Thêm camera")
-        win.geometry("480x430")
+        win.geometry("480x510")
         dlg = {"win": win, "index": index, "type": tk.StringVar(
             value=(editing or {}).get("type", "usb"))}
         ui_kit.make_label(win, text="Sửa camera" if editing
@@ -3816,6 +4096,21 @@ class CameraApp:
         dlg["source"].pack(fill="x", padx=16, pady=2)
         src = (editing or {}).get("source", 0)
         dlg["source"].insert(0, str(src))
+        # v23: chat Telegram rieng cho camera nay (tuy chon).
+        ui_kit.make_label(
+            win, text="Chat Telegram riêng (để trống = dùng chat chính):",
+            kind="body").pack(anchor="w", padx=16, pady=(8, 0))
+        dlg["chat_id"] = ui_kit.make_entry(win)
+        dlg["chat_id"].pack(fill="x", padx=16, pady=2)
+        dlg["chat_id"].insert(0, str(
+            (editing or {}).get("telegram_chat_id", "") or ""))
+        ui_kit.make_label(
+            win,
+            text="Chỉ số, vd: 123456789. Cảnh báo của camera này "
+                 "(té ngã, ra khỏi vùng, khóc...) sẽ gửi về chat đó "
+                 "thay vì chat chính. Nhắn /start cho bot rồi lấy "
+                 "chat ID như hướng dẫn ở mục Telegram.",
+            kind="muted").pack(anchor="w", padx=16, pady=2)
         dlg["result"] = tk.StringVar(value="")
         ui_kit.make_label(win, textvariable=dlg["result"],
                           kind="muted").pack(anchor="w", padx=16, pady=2)
@@ -3851,6 +4146,17 @@ class CameraApp:
             threading.Thread(target=_run, daemon=True).start()
 
         def _save():
+            # v23: chat rieng phai la so (hoac de trong); chu / ky
+            # tu la thi bao loi, khong luu.
+            if cameras_mod is not None:
+                chat_raw = dlg["chat_id"].get().strip()
+                if not cameras_mod.is_valid_chat_id(chat_raw):
+                    messagebox.showerror(
+                        "Lỗi",
+                        "Chat Telegram riêng phải là số "
+                        "(vd: 123456789), hoặc để trống để dùng "
+                        "chat chính.")
+                    return
             cam = self._dialog_camera(dlg)
             if cam is None:
                 messagebox.showerror(
@@ -3943,6 +4249,8 @@ class CameraApp:
             "type": dlg["type"].get(),
             "source": source,
             "enabled": True,
+            # v23: chat rieng (parse_camera chuan hoa: sai -> '').
+            "telegram_chat_id": dlg["chat_id"].get().strip(),
             "safe_zone": (editing.get("safe_zone")
                           if editing is not None else None),
             "safe_zone_polygon": (editing.get("safe_zone_polygon")
@@ -4196,12 +4504,14 @@ class CameraApp:
     def _escalation_sender(self, text, photo_path, kind, track_id=None):
         """Gui leo thang cho nguoi thu 2 (second_chat_id). v15: nut
         ack tren tin leo thang cung mang track_id de chi dung canh
-        bao cua dung nguoi do."""
+        bao cua dung nguoi do. v23: camera co chat rieng thi leo
+        thang ve chat do (nguoi phu trach phong do) thay vi chat
+        nguoi thu 2."""
         if telegram_alert is None:
             return
         note = f"{text}\n(Lưu ý: đã {self.config.get('escalation_minutes', 5):.0f} phút mà chưa ai xác nhận)"
-        telegram_alert.send_to_second_chat(note, photo_path, kind=kind,
-                                           track_id=track_id)
+        self._send_to_escalation_chat(note, photo_path, kind,
+                                      track_id=track_id)
 
     def _check_escalations(self):
         """Kiem tra dinh ky (moi 5 giay): dot canh bao nao het thoi gian
@@ -4407,10 +4717,13 @@ class CameraApp:
             return False
 
     def _telegram_sender(self, text, photo_path, kind, track_id=None):
+        """v23: gui qua chat rieng cua camera dang chon neu co
+        (None = chat chinh)."""
         if telegram_alert is None:
             return
         telegram_alert.send_alert_async(text, photo_path, kind=kind,
-                                        track_id=track_id)
+                                        track_id=track_id,
+                                        chat_id=self._alert_chat_id())
 
     def _trigger_alert(self, kind, text, frame, track_id=None,
                        count=True, voice_path=None):
@@ -4492,7 +4805,9 @@ class CameraApp:
                 target=telegram_alert.send_telegram_video,
                 args=(video_path,), daemon=True,
                 kwargs={"caption": text, "kind": kind,
-                        "track_id": track_id}).start()
+                        "track_id": track_id,
+                        # v23: clip ve cung chat rieng cua camera.
+                        "chat_id": self._alert_chat_id()}).start()
         # v17: clip am thanh gui kem 1 lan (khoc/keu cuu); file
         # khong ton tai thi send_telegram_voice tu tra False.
         if voice_path and telegram_alert is not None:
@@ -4500,7 +4815,9 @@ class CameraApp:
                 target=telegram_alert.send_telegram_voice,
                 args=(voice_path,), daemon=True,
                 kwargs={"caption": text, "kind": kind,
-                        "track_id": track_id}).start()
+                        "track_id": track_id,
+                        # v23: voice ve cung chat rieng cua camera.
+                        "chat_id": self._alert_chat_id()}).start()
         return True
 
     def _trigger_urgent(self, frame, fall_seconds, state_obj=None,
@@ -4526,7 +4843,9 @@ class CameraApp:
         if ok:
             state.mark_urgent_sent()
             if telegram_alert is not None:
-                telegram_alert.send_to_second_chat(
+                # v23: bao KHAN phu ve chat rieng cua camera neu co,
+                # khong thi ve chat nguoi thu 2 nhu cu.
+                self._send_to_escalation_chat(
                     text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
                     self._last_photo_path, kind="urgent",
                     track_id=track_id)
@@ -4817,6 +5136,10 @@ class CameraApp:
         if not self._open_camera():
             self.root.after(0, self.stop)
             return
+
+        # v23: mo camera thanh cong lan dau — checklist buoc 1 xong
+        # (luong UI se doc co nay o _refresh_setup_checklist).
+        self._camera_opened_once = True
 
         frame_skip = max(1, int(self.config.get("frame_skip", 3)))
         # v22: FPS thich ung — tao bo theo doi theo frame_skip
@@ -5716,6 +6039,14 @@ class CameraApp:
             if time.time() - self._last_audio_level_update >= 1.0:
                 self._last_audio_level_update = time.time()
                 self._refresh_audio_level()
+        except Exception:
+            pass
+        # v23: checklist lan dau — cap nhat toi da 1 lan / giay
+        # (tinh tu trang thai that + co mo camera lan dau).
+        try:
+            if time.time() - self._last_setup_check >= 1.0:
+                self._last_setup_check = time.time()
+                self._refresh_setup_checklist()
         except Exception:
             pass
         # v7: kiem tra suc khoe dinh ky (Telegram / mic / ping 6 gio).

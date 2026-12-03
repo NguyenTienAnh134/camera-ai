@@ -28,7 +28,8 @@
       ],
       "safe_zone_polygon": [],
       "source": 0,
-      "type": "usb"
+      "type": "usb",
+      "telegram_chat_id": ""
     },
     {
       "bed_zone": [],
@@ -42,7 +43,8 @@
       ],
       "safe_zone_polygon": [],
       "source": "rtsp://admin:matkhau@192.168.1.64:554/stream1",
-      "type": "rtsp"
+      "type": "rtsp",
+      "telegram_chat_id": ""
     }
   ],
   "conf": 0.25,
@@ -95,5 +97,12 @@
   "telegram_token": "PASTE_TELEGRAM_BOT_TOKEN_HERE",
   "test_mode": false,
   "theme": "light",
-  "update_check_enabled": true
+  "update_check_enabled": true,
+  "setup_done": {
+    "camera": false,
+    "telegram": false,
+    "zone": false,
+    "calibration": false
+  },
+  "setup_checklist_hidden": false
 }

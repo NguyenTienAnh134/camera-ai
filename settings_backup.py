@@ -58,17 +58,29 @@ KNOWN_KEYS = frozenset({
     "config_version",
     # v22: FPS thich ung — bat/tat + 2 nguong FPS.
     "adaptive_fps", "fps_low_threshold", "fps_high_threshold",
+    # v23: checklist lan dau — 4 buoc + co an the (khong chua bi
+    # mat). Chat rieng tung camera (trong "cameras") duoc xu ly
+    # rieng o export/import ben duoi (loai khi xuat, giu khi nhap).
+    "setup_done", "setup_checklist_hidden",
 })
 
 
 def export_settings(config):
     """config (dict) -> dict san sang ghi JSON.
-    Chi giu khoa da biet, LOAI BO toan bo bi mat. Khong sua config goc."""
+    Chi giu khoa da biet, LOAI BO toan bo bi mat. Khong sua config goc.
+    v23: chat Telegram RIENG tung camera (trong "cameras") cung bi
+    loai — chat ID xac dinh nguoi nhan canh bao, khong duoc de lo
+    vao file sao luu co the gui cho nguoi khac."""
     cfg = config or {}
     settings = {}
     for key in sorted(KNOWN_KEYS):
         if key in cfg:
             settings[key] = copy.deepcopy(cfg[key])
+    cams = settings.get("cameras")
+    if isinstance(cams, list):
+        for cam in cams:
+            if isinstance(cam, dict):
+                cam["telegram_chat_id"] = ""
     return {
         "format": BACKUP_FORMAT,
         "version": BACKUP_VERSION,
@@ -97,6 +109,19 @@ def import_settings(backup, current):
     for key, value in settings.items():
         if key in KNOWN_KEYS and key not in SECRET_KEYS:
             result[key] = copy.deepcopy(value)
+    # v23: chat rieng tung camera KHONG BAO GIO lay tu file sao luu
+    # (file xuat ra da bi loai; file sua tay co chua cung bi bo qua)
+    # — giu chat hien tai tren may theo ten camera.
+    if isinstance(result.get("cameras"), list):
+        current_chats = {}
+        for cam in (current or {}).get("cameras") or []:
+            if isinstance(cam, dict) and cam.get("name"):
+                current_chats[str(cam["name"])] = str(
+                    cam.get("telegram_chat_id") or "")
+        for cam in result["cameras"]:
+            if isinstance(cam, dict):
+                cam["telegram_chat_id"] = current_chats.get(
+                    str(cam.get("name") or ""), "")
     # Phong thu sau: bi mat hien tai khong bao gio bi ghi de.
     for key in SECRET_KEYS:
         if key in (current or {}):
