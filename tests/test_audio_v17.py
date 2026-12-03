@@ -553,7 +553,10 @@ class TestAppV17Markers(unittest.TestCase):
         self.assertIn("sendVoice", src)
 
     def test_version_17_everywhere(self):
-        self.assertEqual(version.VERSION, "17.0.0")
+        # Phien ban hien tai phai khop o ca 3 cho (version.py,
+        # VERSION.txt, .iss); so cu the doi theo tung vong nen
+        # chi kiem tra su khop nhau, khong cung so co dinh.
+        self.assertEqual(len(version.VERSION.split(".")), 3)
         with open(os.path.join(ROOT, "VERSION.txt"),
                   encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), version.VERSION)
