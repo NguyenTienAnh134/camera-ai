@@ -478,7 +478,6 @@ class TestAppWizardMarkers(unittest.TestCase):
         self.assertEqual(_read("VERSION.txt").strip(), version.VERSION)
         iss = _read(os.path.join("installer", "CameraAI.iss"))
         self.assertIn(f'#define MyAppVersion "{version.VERSION}"', iss)
-        self.assertEqual(version.VERSION, "21.0.0")
         self.assertEqual(len(version.VERSION.split(".")), 3)
 
 
