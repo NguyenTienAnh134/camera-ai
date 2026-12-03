@@ -20,6 +20,7 @@ import os
 import queue
 import threading
 import time
+from datetime import datetime
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -72,6 +73,12 @@ try:
     import system_health as system_health_mod
 except Exception:
     system_health_mod = None
+
+# v8: bao cao hanh vi hang ngay (thuan tuy, khong can Tkinter).
+try:
+    import digest as digest_mod
+except Exception:
+    digest_mod = None
 
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
@@ -148,6 +155,12 @@ DEFAULT_CONFIG = {
     "health_camera_down_seconds": 60.0,
     "health_cooldown_minutes": 30.0,
     "health_ping_hours": 6.0,
+    # --- v8: bao cao hanh vi hang ngay qua Telegram ---
+    # Gui 1 tin tom tat moi ngay luc digest_hour (mac dinh 21h).
+    # last_digest_date: ngay YYYY-MM-DD da gui gan nhat ('' = chua gui).
+    "digest_enabled": True,
+    "digest_hour": 21,
+    "last_digest_date": "",
 }
 
 THEMES = {
@@ -250,6 +263,13 @@ def load_config():
             cfg[key] = max(lo, min(hi, v))
         except Exception:
             cfg[key] = default
+    # v8: bao cao ngay - chi giu gia tri hop le.
+    cfg["digest_enabled"] = bool(cfg.get("digest_enabled", True))
+    try:
+        cfg["digest_hour"] = max(0, min(23, int(cfg.get("digest_hour", 21))))
+    except Exception:
+        cfg["digest_hour"] = 21
+    cfg["last_digest_date"] = str(cfg.get("last_digest_date") or "")
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
     return cfg
@@ -345,6 +365,12 @@ class CameraApp:
         self._last_health_check = 0.0
         self._health_banner_visible = False
         self._make_health_monitor()
+        # v8: bao cao ngay (gui 1 lan / ngay, 1 tin duy nhat).
+        self._digest_sending = False
+        self._last_digest_check = 0.0
+        self.btn_digest = None
+        self.btn_digest_ctrl = None
+        self._digest_buttons = []
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -546,10 +572,17 @@ class CameraApp:
         hist_row.pack(fill="x", padx=12, pady=(0, 10))
         ui_kit.make_button(hist_row, text="Làm mới", kind="secondary",
                            command=self.refresh_history).pack(
-            side="left", fill="x", expand=True, padx=(0, 4))
+            side="left", fill="x", expand=True, padx=(0, 2))
         ui_kit.make_button(hist_row, text="Mở thư mục alerts", kind="secondary",
                            command=self.open_alerts_folder).pack(
-            side="left", fill="x", expand=True, padx=(4, 0))
+            side="left", fill="x", expand=True, padx=2)
+        # v8: gui bao cao ngay hom nay ngay lap tuc (1 tin duy nhat,
+        # khong dung co che 3 lan / ack cua canh bao te nga).
+        self.btn_digest = ui_kit.make_button(
+            hist_row, text="📊  Gửi báo cáo hôm nay", kind="secondary",
+            command=self.send_digest_now)
+        self.btn_digest.pack(side="left", fill="x", expand=True, padx=(2, 0))
+        self._digest_buttons.append(self.btn_digest)
 
         # Nhat ky nam o cua so rieng (mo bang nut nay), khong chiem cho
         # duoi video nhu v4.
@@ -598,6 +631,15 @@ class CameraApp:
         ui_kit.make_button(ctrl, text="🎯  Hiệu chỉnh camera", kind="secondary",
                            command=self.open_calibration_wizard).pack(
             fill="x", padx=12, pady=2)
+        # v8: nut gui bao cao ngay thu 2 o day (cung lenh voi nut o the
+        # Lich su). The Lich su bi co lai tren man hinh 768 px cao
+        # (video 480 px + cac the khac vuot chieu cao cua so), nen nut
+        # o the Dieu khien — luon hien — moi chac chan bam duoc.
+        self.btn_digest_ctrl = ui_kit.make_button(
+            ctrl, text="📊  Gửi báo cáo hôm nay", kind="secondary",
+            command=self.send_digest_now)
+        self.btn_digest_ctrl.pack(fill="x", padx=12, pady=2)
+        self._digest_buttons.append(self.btn_digest_ctrl)
         self._alarm_switch = ui_kit.make_switch(
             ctrl, "Âm báo khi có cảnh báo", self.alarm_var)
         self._alarm_switch.pack(anchor="w", padx=12, pady=2)
@@ -1140,6 +1182,83 @@ class CameraApp:
         else:
             messagebox.showerror("Loi", "Chua gui duoc. Kiem tra Token / Chat ID va mang.")
             self.log("Test Telegram that bai (thieu token/chat_id hoac loi mang)")
+
+    # ---------- v8: bao cao hanh vi hang ngay qua Telegram ----------
+    # 1 tin tom tat / ngay (mac dinh 21h), khong dung co che 3 lan /
+    # 5 phut / ack cua canh bao te nga, khong gui cho nguoi thu 2.
+    def _maybe_send_digest(self, now=None):
+        """Gui tu dong neu da qua digest_hour hom nay va chua gui.
+        Goi toi da 1 lan / 60 giay tu _poll_display."""
+        if digest_mod is None or telegram_alert is None:
+            return
+        now = now or datetime.now()
+        if not digest_mod.should_send_digest(
+                now, self.config.get("last_digest_date", ""),
+                self.config.get("digest_hour", 21),
+                self.config.get("digest_enabled", True)):
+            return
+        self._send_digest_async(now.strftime("%Y-%m-%d"))
+
+    def send_digest_now(self):
+        """Nut 'Gui bao cao hom nay': gui bao cao cua ngay hien tai
+        ngay lap tuc (du chua toi digest_hour)."""
+        if digest_mod is None:
+            messagebox.showerror("Lỗi", "Thiếu module digest.py trong thư mục app.")
+            return
+        if self._digest_sending:
+            return
+        self._send_digest_async(datetime.now().strftime("%Y-%m-%d"))
+
+    def _send_digest_async(self, day):
+        """Xay dung noi dung roi gui o thread rieng (khong dong UI
+        trong luc cho Telegram). Chi gui khi chua co luong gui nao."""
+        if self._digest_sending:
+            return
+        if telegram_alert is None or digest_mod is None:
+            self.log("Không gửi được báo cáo: thiếu module Telegram/digest")
+            return
+        try:
+            text = digest_mod.build_daily_digest(self.history.load(), day)
+        except Exception as e:
+            log.warning("Loi xay dung bao cao ngay: %s", e)
+            self.log("Không xây dựng được báo cáo ngày")
+            return
+        self._digest_sending = True
+        for btn in self._digest_buttons:
+            try:
+                btn.configure(state="disabled")
+            except Exception:
+                pass
+
+        def _send():
+            ok = False
+            try:
+                # kind=None: tin thuong, khong kem nut ack.
+                ok = bool(telegram_alert.send_telegram_message(text, kind=None))
+            except Exception as e:
+                log.warning("Loi gui bao cao ngay: %s", e)
+            self.root.after(0, lambda: self._digest_send_done(ok, day))
+
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _digest_send_done(self, ok, day):
+        """Chay o luong UI sau khi gui xong: mo lai nut, ghi log,
+        chi ghi ngay da gui khi gui thanh cong."""
+        self._digest_sending = False
+        for btn in self._digest_buttons:
+            try:
+                btn.configure(state="normal")
+            except Exception:
+                pass
+        if ok:
+            self.config["last_digest_date"] = day
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log.warning("Loi luu last_digest_date: %s", e)
+            self.log(f"Đã gửi báo cáo ngày {day} qua Telegram")
+        else:
+            self.log("Gửi báo cáo ngày thất bại (kiểm tra Token / Chat ID và mạng)")
 
     # ---------- v6: wizard hieu chinh camera (1 phut, bo qua duoc) ----------
     # Luong: buoc 1 dung thang 10 giay (do tam + chieu cao hop) ->
@@ -2294,6 +2413,14 @@ class CameraApp:
         # v7: kiem tra suc khoe dinh ky (Telegram / mic / ping 6 gio).
         try:
             self._health_check_now()
+        except Exception:
+            pass
+        # v8: bao cao ngay - kiem tra toi da 1 lan / 60 giay (vong lap
+        # _poll_display chay moi 30 ms, khong kiem tra moi lan).
+        try:
+            if time.time() - self._last_digest_check >= 60.0:
+                self._last_digest_check = time.time()
+                self._maybe_send_digest()
         except Exception:
             pass
         self.root.after(30, self._poll_display)
