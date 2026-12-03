@@ -1,5 +1,7 @@
 {
   "alarm_sound": true,
+  "activity_keep_days": 30,
+  "alert_media_keep_days": 30,
   "audio_enabled": false,
   "audio_threshold": 0.08,
   "audio_cry_threshold": 0.5,

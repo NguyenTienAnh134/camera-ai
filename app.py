@@ -159,7 +159,8 @@ import ui_kit
 
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
-    AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
+    AlertManager, DetectorState, VideoClipRecorder,
+    cleanup_old_alert_media, enhance_dark_frame,
     is_alert_muted, is_night_time, is_quiet_hour,
     is_valid_person_box, normalize_quiet_mute_kinds, parse_quiet_time,
     pose_is_lying, should_enhance_dark, should_run_detection,
@@ -289,6 +290,14 @@ DEFAULT_CONFIG = {
     "quiet_start": "22:00",
     "quiet_end": "07:00",
     "quiet_mute_kinds": ["zone", "inactive", "cry"],
+    # --- v20: ve sinh du lieu (giu gon file theo thoi gian) ---
+    # activity_keep_days: chi giu du lieu hoat dong 30 ngay gan
+    # nhat (cat tia tu dong khi mo app + 1 lan / ngay).
+    # alert_media_keep_days: tu xoa anh / clip / ghi am canh bao
+    # cu hon 30 ngay (bao hom nay khong bao gio bi xoa).
+    # Sua truc tiep trong config.json neu muon doi (1-365 ngay).
+    "activity_keep_days": 30,
+    "alert_media_keep_days": 30,
 }
 
 THEMES = {
@@ -450,6 +459,13 @@ def load_config():
         cfg[_key] = _v if parse_quiet_time(_v) is not None else _default
     cfg["quiet_mute_kinds"] = normalize_quiet_mute_kinds(
         cfg.get("quiet_mute_kinds"))
+    # v20: ve sinh du lieu — so ngay giu lai (1-365, sai thi ve 30).
+    for _key in ("activity_keep_days", "alert_media_keep_days"):
+        try:
+            _v = int(cfg.get(_key, 30))
+        except Exception:
+            _v = 30
+        cfg[_key] = max(1, min(365, _v))
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -684,6 +700,10 @@ class CameraApp:
         # that); banner nhac dung thu sap het.
         self._last_quiet_record = {}
         self._trial_banner_visible = False
+        # v20: ve sinh du lieu — ngay da chay cat tia gan nhat
+        # (de chay lai 1 lan / ngay trong _poll_display).
+        self._last_hygiene_date = ""
+        self.data_hygiene_text = None
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -706,6 +726,13 @@ class CameraApp:
         # v11: kiem tra ban moi 1 lan / ngay, bat dau sau 5 giay
         # (luong rieng, khong chan UI — xem _auto_update_check).
         self.root.after(5000, self._auto_update_check)
+        # v20: ve sinh du lieu 1 lan khi mo app (luong rieng,
+        # khong chan UI) + 1 lan / ngay trong _poll_display.
+        self._start_data_hygiene()
+        try:
+            self._update_data_hygiene_note()
+        except Exception:
+            pass
         # v7.1: KHONG tu mo wizard hieu chinh nua (v6: after(600) mo
         # cua so 720x640 che mat cua so chinh, user tuong khong co
         # nut mo camera). Thay bang nhac nho mau vang o the Dieu
@@ -1205,6 +1232,13 @@ class CameraApp:
         ui_kit.make_button(backup_row, text="📥  Khôi phục cài đặt", kind="secondary",
                            command=self._restore_settings).pack(
             side="left", fill="x", expand=True, padx=(2, 0))
+        # v20: ghi chu ve sinh du lieu (so ngay dang luu + gioi
+        # han giu lai; cap nhat trong _refresh_settings_entries
+        # va _poll_display).
+        self.data_hygiene_text = tk.StringVar(value="")
+        ui_kit.make_label(
+            settings_body, textvariable=self.data_hygiene_text,
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
         tele_body = self._collapsible(right, "Telegram")
         self.entry_token = self._entry_row(tele_body, "Token:", self.config["telegram_token"], show="*")
@@ -2095,6 +2129,7 @@ class CameraApp:
             pass
         self._update_license_label()
         self._update_telegram_label()
+        self._update_data_hygiene_note()
 
     def activate_license(self):
         key = self.entry_license.get().strip()
@@ -2304,6 +2339,60 @@ class CameraApp:
             activity_mod is not None and person_found
             and activity_mod.is_sleeping(state, box))
         return (person_found, inactive, sleeping)
+
+    def _run_data_hygiene(self):
+        """v20: cat tia du lieu cu (luong rieng, khong chan UI).
+        - ActivityStore: chi giu activity_keep_days ngay gan nhat.
+        - alerts/: xoa anh / clip / ghi am cu hon
+          alert_media_keep_days ngay (khong xoa file hom nay).
+        Chi ghi log; khong bao gio raise."""
+        removed_days = 0
+        removed_files = 0
+        try:
+            if self.activity is not None:
+                removed_days = self.activity.prune(
+                    int(self.config.get("activity_keep_days", 30)))
+        except Exception as e:
+            log.warning("Khong cat tia duoc du lieu hoat dong: %s", e)
+        try:
+            removed_files = cleanup_old_alert_media(
+                "alerts",
+                int(self.config.get("alert_media_keep_days", 30)))
+        except Exception as e:
+            log.warning("Khong don duoc media canh bao cu: %s", e)
+        if removed_days or removed_files:
+            log.info("Ve sinh du lieu: da xoa %d ngay hoat dong cu, "
+                     "%d file media cu", removed_days, removed_files)
+
+    def _start_data_hygiene(self):
+        """v20: chay _run_data_hygiene trong luong rieng (mo app /
+        sang ngay moi). Ghi ngay truoc khi chay de khong chay
+        trung 2 lan trong cung 1 ngay."""
+        try:
+            self._last_hygiene_date = datetime.now().strftime("%Y-%m-%d")
+            threading.Thread(target=self._run_data_hygiene,
+                             daemon=True).start()
+        except Exception:
+            pass
+
+    def _update_data_hygiene_note(self):
+        """v20: cap nhat ghi chu du lieu o the Cai dat (luong
+        chinh — khong goi tu luong worker)."""
+        try:
+            text_var = getattr(self, "data_hygiene_text", None)
+            if text_var is None:
+                return
+            days = (self.activity.day_count()
+                    if self.activity is not None else 0)
+            text_var.set(
+                f"💾 Dữ liệu hoạt động: đang lưu {days} ngày "
+                f"(giữ tối đa "
+                f"{self.config.get('activity_keep_days', 30)} ngày, "
+                f"tự cắt tỉa khi mở app). Ảnh / clip / ghi âm cảnh báo "
+                f"cũ hơn {self.config.get('alert_media_keep_days', 30)} "
+                f"ngày tự xóa (không xóa file hôm nay).")
+        except Exception:
+            pass
 
     def _activity_tick(self, now):
         """v16: ghi 1 phut hoat dong vao ActivityStore khi sang phut
@@ -4858,6 +4947,15 @@ class CameraApp:
                 self._maybe_send_digest()
                 self._maybe_send_weekly_digest()
                 self._refresh_dashboard()
+        except Exception:
+            pass
+        # v20: ve sinh du lieu 1 lan / ngay (cat tia + don media
+        # cu) + cap nhat ghi chu o the Cai dat.
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            if today != getattr(self, "_last_hygiene_date", ""):
+                self._start_data_hygiene()
+            self._update_data_hygiene_note()
         except Exception:
             pass
         self.root.after(30, self._poll_display)

@@ -52,6 +52,8 @@ KNOWN_KEYS = frozenset({
     # tieng la cau hinh nang cao, sua truc tiep trong config.json).
     "quiet_hours_enabled", "quiet_start", "quiet_end",
     "quiet_mute_kinds",
+    # v20: ve sinh du lieu — so ngay giu lai (1-365).
+    "activity_keep_days", "alert_media_keep_days",
 })
 
 

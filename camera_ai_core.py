@@ -320,6 +320,68 @@ def is_alert_muted(kind, now=None, quiet_enabled=False,
     return is_quiet_hour(now, quiet_start, quiet_end)
 
 
+# v20: don dep anh / clip canh bao cu (theo khuyen nghi bao mat
+# trong RESEARCH.md: tu xoa media canh bao sau 7-30 ngay).
+# Chi xoa file media (anh .jpg/.png, clip .mp4, ghi am .wav) nam
+# TRUC TIEP trong thu muc alerts/, cu hon keep_days ngay. KHONG
+# bao gio xoa: file cua NGAY HOM NAY, file .json (history.json /
+# activity.json), file khong phai media, thu muc con.
+ALERT_MEDIA_EXTENSIONS = frozenset(
+    {".jpg", ".jpeg", ".png", ".mp4", ".wav"})
+ALERT_MEDIA_KEEP_DAYS_DEFAULT = 30
+
+
+def cleanup_old_alert_media(alerts_dir="alerts", keep_days=30, now=None):
+    """Xoa file media canh bao cu hon keep_days ngay trong
+    alerts_dir. Tra ve so file da xoa (0 neu thu muc khong ton
+    tai / khong co file cu). now: datetime hoac timestamp (de
+    test); mac dinh thoi diem hien tai. Khong bao gio raise."""
+    try:
+        keep = int(keep_days)
+    except Exception:
+        keep = ALERT_MEDIA_KEEP_DAYS_DEFAULT
+    keep = max(1, keep)
+    try:
+        if isinstance(now, datetime):
+            now_ts = now.timestamp()
+            today_str = now.strftime("%Y-%m-%d")
+        elif now is not None:
+            now_ts = float(now)
+            today_str = time.strftime(
+                "%Y-%m-%d", time.localtime(now_ts))
+        else:
+            now_ts = time.time()
+            today_str = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+    except Exception:
+        return 0
+    cutoff_ts = now_ts - keep * 86400.0
+    removed = 0
+    try:
+        entries = os.listdir(alerts_dir)
+    except Exception:
+        return 0
+    for name in entries:
+        path = os.path.join(alerts_dir, name)
+        try:
+            if not os.path.isfile(path):
+                continue  # thu muc con — khong dong vao
+            _, ext = os.path.splitext(name)
+            if ext.lower() not in ALERT_MEDIA_EXTENSIONS:
+                continue  # history.json / activity.json / .log / .txt
+            mtime = os.path.getmtime(path)
+            # Khong bao gio xoa file cua ngay hom nay (du cu may
+            # gio di nua — bao hom nay phai xem lai duoc).
+            if time.strftime("%Y-%m-%d",
+                             time.localtime(mtime)) == today_str:
+                continue
+            if mtime < cutoff_ts:
+                os.remove(path)
+                removed += 1
+        except Exception:
+            continue
+    return removed
+
+
 def should_enhance_dark(mean_brightness, is_night, night_enhance=True,
                         dark_threshold=DARK_FRAME_MEAN):
     """True neu frame nen duoc tang sang truoc khi detect.

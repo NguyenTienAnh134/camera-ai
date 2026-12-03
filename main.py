@@ -19,6 +19,11 @@
 # loc thu vat, canh bao rieng tung nguoi (3 lan / 5 phut / ack
 # theo track), tang sang chi tren ban sao detect (khong ghi de
 # frame hien thi / luu clip nhu truoc v14).
+# v20: gio yen lang nhu app.py v19 — zone / inactive / cry ban
+# dem chi ghi Lich su + hoat dong ngay, KHONG gui Telegram; te
+# nga / keu cuu / bao KHAN khong bao gio bi tat. Canh bao that
+# dem vao ActivityStore (alerts/activity.json) nhu app.py v16;
+# cat tia du lieu cu khi khoi dong (v20).
 #
 # Cai dat Telegram: copy telegram_config.example.py thanh telegram_config.py
 # va dien TOKEN / CHAT_ID, hoac dien vao config.json (xem config.example.json).
@@ -26,15 +31,24 @@
 """Headless monitor v4: fall + safe zone + inactivity, Telegram 3x / 5 min, ack."""
 import os
 import time
+from datetime import datetime
 
 import cv2
 
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
     AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
-    is_night_time, is_valid_person_box, should_enhance_dark,
-    should_run_detection,
+    is_alert_muted, is_night_time, is_valid_person_box,
+    normalize_quiet_mute_kinds, parse_quiet_time,
+    should_enhance_dark, should_run_detection,
 )
+
+# v20: kho hoat dong ngay (ghi canh bao that + cat tia du lieu cu).
+# Thieu module thi main.py van chay nhu cu, chi khong ghi so lieu.
+try:
+    from activity import ActivityStore
+except Exception:
+    ActivityStore = None
 
 # v15: theo doi nhieu nguoi + loc thu vat (ngang app.py v14).
 # Thieu module thi main.py van chay ban don (1 DetectorState,
@@ -88,6 +102,14 @@ def _load_config():
            "test_mode": False, "missing_zone_time": 10.0,
            # v14: tang sang ban dem truoc khi detect (mac dinh bat).
            "night_enhance": True,
+           # v19/v20: gio yen lang (mac dinh TAT nhu app.py) —
+           # zone / inactive / cry ban dem chi ghi Lich su +
+           # hoat dong ngay, khong gui Telegram.
+           "quiet_hours_enabled": False, "quiet_start": "22:00",
+           "quiet_end": "07:00",
+           "quiet_mute_kinds": ["zone", "inactive", "cry"],
+           # v20: ve sinh du lieu (giong app.py).
+           "activity_keep_days": 30, "alert_media_keep_days": 30,
            # v7: watchdog (mat camera / Telegram qua 60 giay moi bao).
            "health_enabled": True, "health_camera_down_seconds": 60.0,
            "health_cooldown_minutes": 30.0, "health_ping_hours": 6.0}
@@ -98,7 +120,44 @@ def _load_config():
                 cfg.update(json.load(f))
     except Exception:
         pass
+    # v20: chuan hoa gio yen lang + so ngay giu du lieu (giong
+    # app.py load_config; sai dinh dang thi ve mac dinh).
+    try:
+        cfg["quiet_hours_enabled"] = bool(cfg.get("quiet_hours_enabled",
+                                                  False))
+        for _key, _default in (("quiet_start", "22:00"),
+                               ("quiet_end", "07:00")):
+            _v = str(cfg.get(_key, _default) or _default).strip()
+            cfg[_key] = _v if parse_quiet_time(_v) is not None else _default
+        cfg["quiet_mute_kinds"] = normalize_quiet_mute_kinds(
+            cfg.get("quiet_mute_kinds"))
+        for _key in ("activity_keep_days", "alert_media_keep_days"):
+            try:
+                _n = int(cfg.get(_key, 30))
+            except Exception:
+                _n = 30
+            cfg[_key] = max(1, min(365, _n))
+    except Exception:
+        pass
     return cfg
+
+
+def _is_quiet_muted(kind, cfg, now=None):
+    """v20: True neu loai canh bao nay bi tat tieng luc nay trong
+    main.py (cung ham is_alert_muted + cung config voi app.py).
+    now: datetime / timestamp (de test bang dong ho gia);
+    None -> thoi diem hien tai. Te nga / keu cuu / bao KHAN
+    khong bao gio bi tat (luat cung o camera_ai_core.py)."""
+    try:
+        return bool(is_alert_muted(
+            kind, now=now,
+            quiet_enabled=bool((cfg or {}).get("quiet_hours_enabled",
+                                               False)),
+            quiet_start=str((cfg or {}).get("quiet_start", "22:00")),
+            quiet_end=str((cfg or {}).get("quiet_end", "07:00")),
+            quiet_mute_kinds=(cfg or {}).get("quiet_mute_kinds")))
+    except Exception:
+        return False
 
 
 def _first_enabled_camera(cfg):
@@ -224,6 +283,20 @@ def main():
     if cfg.get("test_mode"):
         print("Che do test: khong cu dong 30s, ra khoi vung 5s")
     history = AlertHistory()
+    # v20: kho hoat dong ngay (giong app.py v16) + cat tia du
+    # lieu cu khi khoi dong (chi giu activity_keep_days ngay).
+    activity = None
+    if ActivityStore is not None:
+        try:
+            activity = ActivityStore()
+            _removed = activity.prune(
+                int(cfg.get("activity_keep_days", 30)))
+            if _removed:
+                print(f"Ve sinh du lieu: da xoa {_removed} ngay "
+                      f"hoat dong cu.")
+        except Exception as e:
+            print(f"Khong mo duoc kho hoat dong: {e}")
+            activity = None
     recorder = VideoClipRecorder()
     print("Camera AI dang chay. Bam q de dung.")
     print(f"Telegram: {'bat' if has_telegram else 'tat (chua cau hinh)'}")
@@ -248,6 +321,10 @@ def main():
 
     last_alert_text = {}
     last_alert_photo = {}
+    # v20: gio yen lang — lan ghi lich su gan nhat / (kind,
+    # track) de canh bao bi tat tieng khong spam Lich su moi
+    # frame (chi ghi 1 lan / 5 phut nhu dot canh bao that).
+    _last_quiet_record = {}
     last_escalation_check = 0.0
     last_timer_print = 0.0  # v4.1: in dong ho dem nguoc moi 5 giay
 
@@ -391,6 +468,16 @@ def main():
                     video_path = None
             history.append(kind, text, photo_path=last_photo.get("path"),
                            video_path=video_path)
+            # v20: dem su kien that vao hoat dong ngay (fall / zone /
+            # inactive; record_alert tu bo qua loai khac nhu urgent)
+            # — giong app.py v16 (chi dem khi dot that su duoc gui).
+            if activity is not None:
+                try:
+                    activity.record_alert(
+                        kind, datetime.now().strftime("%Y-%m-%d"),
+                        cam.get("name", "Camera 1"))
+                except Exception:
+                    pass
             if video_path and has_telegram:
                 import telegram_alert as _ta
                 _ta.send_telegram_video(video_path, caption=text, kind=kind,
@@ -399,6 +486,36 @@ def main():
             # v15: key theo (kind, track_id) de leo thang rieng tung nguoi.
             last_alert_text[(kind, track_id)] = text
             last_alert_photo[(kind, track_id)] = last_photo.get("path")
+
+        def _maybe_trigger(kind, text, frame, track_id=None):
+            """v20: gui 1 dot canh bao — nhung neu dang trong gio
+            yen lang va kind bi tat tieng thi KHONG goi
+            manager.trigger (khong tieu cooldown / khong can ack),
+            chi ghi vao Lich su + dem vao hoat dong ngay (1 lan /
+            5 phut / (kind, track)) + in dong log, giong app.py
+            v19. Te nga / keu cuu / bao KHAN khong bao gio vao
+            nhanh tat tieng (luat cung o camera_ai_core.py).
+            Tra True neu dot da duoc gui that (de _after_trigger
+            chay), False neu khong."""
+            if _is_quiet_muted(kind, cfg):
+                now_t = time.time()
+                key = (kind, track_id)
+                if now_t - _last_quiet_record.get(key, 0.0) < ALERT_COOLDOWN:
+                    return False
+                _last_quiet_record[key] = now_t
+                if activity is not None:
+                    try:
+                        activity.record_alert(
+                            kind, datetime.now().strftime("%Y-%m-%d"),
+                            cam.get("name", "Camera 1"))
+                    except Exception:
+                        pass
+                history.append(
+                    kind, text + " (giờ yên lặng — chưa gửi Telegram)")
+                print(f"Da tat tieng canh bao {kind} (gio yen lang): "
+                      f"{text}")
+                return False
+            return manager.trigger(kind, text, frame, track_id=track_id)
 
         multi = tracker is not None and tracker.active_count > 1
         for tr in track_results:
@@ -411,7 +528,7 @@ def main():
             if tbox is not None and st["valid_box"]:
                 if st["lying"]:
                     status_list.append("TE NGA!" + suffix)
-                    if manager.trigger(
+                    if _maybe_trigger(
                             "fall", f"CANH BAO: {name}Phat hien te nga!",
                             frame, track_id=tid):
                         _after_trigger(
@@ -425,7 +542,7 @@ def main():
                     urgent_text = (f"🚨 KHẨN: {name}Người bị ngã đã nằm yên "
                                    f"{int(st['fall_seconds'])} giây mà chưa tự dậy được! "
                                    f"Hãy kiểm tra ngay.")
-                    if manager.trigger("urgent", urgent_text, frame,
+                    if _maybe_trigger("urgent", urgent_text, frame,
                                        track_id=tid):
                         tr["state_obj"].mark_urgent_sent()
                         _after_trigger("urgent", urgent_text, tid)
@@ -437,7 +554,7 @@ def main():
                                 track_id=tid)
                 if st["inactive"]:
                     status_list.append("KHONG CU DONG LAU!" + suffix)
-                    if manager.trigger(
+                    if _maybe_trigger(
                             "inactive",
                             f"CANH BAO: {name}Khong cu dong lau!",
                             frame, track_id=tid):
@@ -453,7 +570,7 @@ def main():
             if st["outside"]:
                 if tbox is not None:
                     status_list.append("ROI VUNG AN TOAN!" + suffix)
-                    if manager.trigger(
+                    if _maybe_trigger(
                             "zone",
                             f"CANH BAO: {name}Roi khoi vung an toan!",
                             frame, track_id=tid):
@@ -462,7 +579,7 @@ def main():
                             f"CANH BAO: {name}Roi khoi vung an toan!", tid)
                 else:
                     status_list.append("KHONG THAY NGUOI - ROI VUNG AN TOAN!")
-                    if manager.trigger(
+                    if _maybe_trigger(
                             "zone",
                             "CANH BAO: Khong thay nguoi trong vung an toan "
                             "(co the da roi khoi phong)!", frame,

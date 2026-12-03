@@ -33,6 +33,10 @@ from camera_ai_core import is_lying
 # File du lieu: cung thu muc alerts/ voi history.json (du lieu user,
 # .gitignore da co alerts/ — khong bao gio day len GitHub).
 ACTIVITY_FILE = "alerts/activity.json"
+# v20: chi giu du lieu 30 ngay gan nhat (mac dinh, xem
+# activity_keep_days trong config) — file JSON khong phi to
+# mai theo thoi gian.
+ACTIVITY_KEEP_DAYS_DEFAULT = 30
 
 # Trang thai 1 phut giam sat.
 ACTIVITY_STATES = ("active", "inactive", "absent")
@@ -307,6 +311,52 @@ class ActivityStore:
                 self._save()
 
     # ---------- doc du lieu ----------
+    def day_count(self):
+        """v20: so ngay dang luu trong store (de hien ghi chu Cai
+        dat + test cat tia)."""
+        with self._lock:
+            return len(self._data["days"])
+
+    def prune(self, keep_days=ACTIVITY_KEEP_DAYS_DEFAULT, today=None):
+        """v20: xoa cac ngay cu hon `keep_days` ngay gan nhat (chi
+        giu ngay hom nay + keep_days-1 ngay truoc do). Tra ve so
+        ngay da xoa (0 neu khong co gi de xoa). Khoa ngay sai
+        dinh dang thi GIU LAI (khong xoa du lieu khong hieu).
+        today: date / datetime / 'YYYY-MM-DD' (de test); mac
+        dinh hom nay. Luu file chi khi co xoa that."""
+        try:
+            keep = int(keep_days)
+        except Exception:
+            keep = ACTIVITY_KEEP_DAYS_DEFAULT
+        keep = max(1, keep)
+        if today is None:
+            today_date = date.today()
+        elif isinstance(today, datetime):
+            today_date = today.date()
+        elif isinstance(today, date):
+            today_date = today
+        else:
+            try:
+                today_date = datetime.strptime(
+                    _day_str(today), "%Y-%m-%d").date()
+            except Exception:
+                today_date = date.today()
+        cutoff = today_date - timedelta(days=keep - 1)
+        cutoff_str = cutoff.isoformat()
+        removed = 0
+        with self._lock:
+            for day_str in list(self._data["days"]):
+                try:
+                    datetime.strptime(day_str, "%Y-%m-%d")
+                except Exception:
+                    continue  # khoa la — giu lai, khong xoa
+                if day_str < cutoff_str:
+                    del self._data["days"][day_str]
+                    removed += 1
+            if removed:
+                self._save()
+        return removed
+
     def day_summary(self, day, camera=None):
         """Tom tat 1 ngay. camera=None: cong tat ca camera; neu chi
         dinh 1 camera thi chi lay so cua camera do (sleep + alerts
