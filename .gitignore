@@ -1,7 +1,25 @@
+# Python / venv
 venv/
 __pycache__/
 *.pyc
+*.pyo
+
+# Model YOLO (tai ve lan dau chay, ~6 MB, khong can day len GitHub)
 *.pt
+
+# Anh canh bao (chua anh nguoi that - rieng tu)
 alerts/
+
+# BI MAT - TUYET DOI KHONG DAY LEN GITHUB
 telegram_config.py
 config.json
+
+# Dong goi .exe
+build/
+dist/
+*.spec
+!CameraAI.spec
+installer/Output/
+
+# Log chay app (chi tren may nguoi dung, khong day len GitHub)
+*.log
