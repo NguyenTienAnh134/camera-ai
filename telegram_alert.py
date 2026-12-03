@@ -257,6 +257,35 @@ def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None,
         return False
 
 
+def send_telegram_voice(voice_path, caption="", kind=None, chat_id=None,
+                        track_id=None):
+    """Gui tin nhan thoai .wav/.ogg (v17: clip tieng khoc/keu cuu
+    2-3 giay gui kem canh bao am thanh). Tra True/False. File
+    khong ton tai -> False, khong raise."""
+    token, default_chat = _load_credentials()
+    target = chat_id or default_chat
+    if not token or not target:
+        return False
+    if not voice_path or not os.path.exists(voice_path):
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendVoice"
+        data = {"chat_id": target, "caption": caption}
+        if kind:
+            data["reply_markup"] = json.dumps(
+                _ack_keyboard(kind, track_id))
+        with open(voice_path, "rb") as f:
+            r = requests.post(url, data=data, files={"voice": f}, timeout=30)
+        if r.status_code == 200:
+            print("Da gui voice Telegram:", voice_path)
+            return True
+        print("Loi gui voice Telegram:", r.status_code, r.text[:200])
+        return False
+    except Exception as e:
+        print("Loi gui voice Telegram:", e)
+        return False
+
+
 def send_telegram_video(video_path, caption="", kind=None, chat_id=None,
                         track_id=None):
     """Gui video clip .mp4 (v3). Tra True/False. File lon qua (>50 MB)
@@ -287,15 +316,19 @@ def send_telegram_video(video_path, caption="", kind=None, chat_id=None,
 
 
 def send_alert_async(text, photo_path=None, kind="fall", video_path=None,
-                     track_id=None):
-    """Gui tin + anh (+ video neu co) o thread rieng, khong chan camera.
-    Video chi gui 1 lan (khong lap lai 3 lan nhu tin nhan).
-    v15: track_id de nut ack tren moi tin chi dung canh bao cua
-    dung nguoi do."""
+                     track_id=None, voice_path=None):
+    """Gui tin + anh (+ video / voice neu co) o thread rieng, khong
+    chan camera. Video / voice chi gui 1 lan (khong lap lai 3 lan
+    nhu tin nhan). v15: track_id de nut ack tren moi tin chi dung
+    canh bao cua dung nguoi do. v17: voice_path = clip am thanh
+    2-3 giay gui kem canh bao khoc/keu cuu."""
     def _send():
         send_telegram_message(text, kind=kind, track_id=track_id)
         if photo_path:
             send_telegram_photo(photo_path, caption=text, kind=kind,
+                                track_id=track_id)
+        if voice_path:
+            send_telegram_voice(voice_path, caption=text, kind=kind,
                                 track_id=track_id)
         if video_path:
             send_telegram_video(video_path, caption=text, kind=kind,

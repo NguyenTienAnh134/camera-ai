@@ -12,20 +12,22 @@ KIND_LABELS = {
     "zone": "Ra khỏi vùng",
     "outside": "Ra khỏi vùng",
     "inactive": "Không cử động",
-    "cry": "Tiếng khóc / kêu cứu",
+    "cry": "Tiếng khóc em bé",
+    "help": "Tiếng kêu cứu",
     "audio": "Tiếng khóc / kêu cứu",
     "system": "Hệ thống",
     "health": "Hệ thống",
 }
 
 # Chip loc o the Lich su -> cac kind duoc hien.
-# "cry"/"audio" chi hien o "Tất cả": am thanh tat mac dinh (v4),
-# rat hiem, khong co chip rieng — tranh lam hang chip qua dai.
+# v17: "Am thanh" co chip rieng (cry/help/audio) — am thanh gio la
+# canh bao chinh thuc chu khong con la tinh nang an nhu v4.
 HISTORY_FILTERS = {
     "all": None,                       # hien tat ca
     "fall": ("fall", "urgent"),        # te nga + nam lau sau te
     "zone": ("zone", "outside"),       # ra khoi vung an toan
     "inactive": ("inactive",),         # khong cu dong
+    "audio": ("cry", "audio", "help"),  # tieng khoc / keu cuu (v17)
     "system": ("system", "health"),    # loi he thong / watchdog
 }
 
@@ -34,6 +36,7 @@ FILTER_LABELS = [
     ("Té ngã", "fall"),
     ("Ra khỏi vùng", "zone"),
     ("Không cử động", "inactive"),
+    ("Âm thanh", "audio"),
     ("Hệ thống", "system"),
 ]
 

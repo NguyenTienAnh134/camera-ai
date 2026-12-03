@@ -101,7 +101,7 @@ webcam, kiểm tra tin "đã hoạt động lại".
 | Tính năng | Cách hoạt động |
 |---|---|
 | **Nằm lâu sau té = báo KHẨN** | Té ngã rồi nằm yên liên tục 90 giây (chỉnh được `long_lying_time`, 60–120 giây) → gửi 1 tin **🚨 KHẨN** riêng (3 lần như cảnh báo thường) + gửi ngay cho **người thứ 2** nếu có `second_chat_id`. Chỉ gửi 1 lần / 1 lần té; người đứng dậy thì reset |
-| **Tiếng khóc / kêu cứu (YAMNet)** | Tùy chọn, **mặc định TẮT**. Bật ô “Bật phát hiện tiếng khóc / kêu cứu” trong app → mic laptop đọc 16 kHz, YAMNet (Apache-2.0, chạy CPU) chấm điểm khóc (lớp 19+20) / kêu cứu (lớp 6, 9, 10, 11, 22), ngưỡng ~0,08, cần kéo dài 2,5 giây mới báo, cooldown 60 giây, có nút ack như cảnh báo khác. Âm thanh chỉ phân loại trên máy, **không ghi file, không gửi đi**. Thiếu `tensorflow-hub`/`sounddevice`/mic thì app vẫn chạy, chỉ báo “Âm thanh: tắt” |
+| **Tiếng khóc / kêu cứu (YAMNet)** | Tùy chọn, **mặc định TẮT**. Bật ô “🎤 Nghe tiếng khóc / kêu cứu” trong app → mic laptop đọc 16 kHz, YAMNet (Apache-2.0, chạy CPU) chấm điểm khóc (lớp 19+20) / kêu cứu (lớp 6, 9, 10, 11, 22). **v17:** báo khi điểm vượt ngưỡng **3 cửa sổ 1 giây liên tiếp**, ngưỡng riêng khóc/kêu cứu (mặc định 0,5 — mức bảo thủ, nếu không bao giờ kích hoạt thì hạ xuống 0,1–0,2), gửi cảnh báo như các loại khác (3 lần / 5 phút / nút ack) kèm **clip âm thanh 2–3 giây dạng voice**; lọc lịch sử có chip “Âm thanh”; thẻ Trạng thái có đồng hồ mức ồn. Cần bật mic trong **Cài đặt > Quyền riêng tư > Micro** trên Windows. YAMNet cần `tensorflow-hub` (tải model lần đầu cần mạng) — **KHÔNG đóng gói trong file .exe**. Thiếu `tensorflow-hub`/`sounddevice`/mic thì app vẫn chạy, chỉ báo “Âm thanh: tắt” |
 | **Vùng an toàn polygon + ban đêm** | Bấm nút “Vẽ polygon” rồi bấm từng điểm trên video theo mép cũi/giường/cửa, bấm “Xong polygon” để lưu (vẫn vẽ chữ nhật như v3 nếu muốn). **Ban đêm** (mặc định 22h–05h, chỉnh được `night_start`/`night_end`): ra khỏi vùng chỉ cần 2 giây (`night_out_time`) là báo, và app tự tăng sáng frame tối bằng CLAHE trước khi detect |
 | **Leo thang 2 người Telegram** | Nhập thêm **Chat ID người 2** trong app (hoặc `SECOND_CHAT_ID` trong `telegram_config.py`). Nếu sau 5 phút (`escalation_minutes`) không ai bấm “Đã nhận” thì app gửi lại cảnh báo đó cho người 2 **1 lần**, kèm dòng “đã 5 phút mà chưa ai xác nhận”. Ack từ người nào cũng dừng cảnh báo (cùng 1 bot, cùng nút `ack_<kind>`) |
 | **Vận tốc rơi + vùng giường** | Tâm người tụt nhanh > 120 px/giây trong 0,5 giây rồi nằm yên = té thật (phân biệt với nằm xuống từ từ). Vẽ **vùng giường** (nút “Vẽ vùng giường”, kéo chuột): người nằm **trong vùng giường** thì **không báo té ngã**, chỉ theo dõi không cử động — giảm báo nhầm khi ngủ trưa / nằm xem TV |
@@ -111,7 +111,11 @@ Cài YAMNet (chỉ khi muốn bật âm thanh):
 pip install tensorflow-hub sounddevice
 ```
 Lần đầu chạy, model YAMNet tải về từ TensorFlow Hub (cần mạng). Không cài
-2 thư viện này thì app vẫn chạy bình thường, âm thanh tắt.
+2 thư viện này thì app vẫn chạy bình thường, âm thanh tắt. **Chú ý:**
+tensorflow-hub **không** đóng gói trong file .exe (quá nặng) — máy nào
+muốn bật âm thanh thì cài thêm 2 thư viện trên, và bật mic trong
+**Cài đặt > Quyền riêng tư > Micro** trên Windows (nếu không mic sẽ
+im lặng dù đã bật trong app).
 
 Hiệu năng (v3): YOLO chỉ chạy **mỗi 3 frame** (chỉnh được trong Cài đặt),
 giữ lại hộp ở frame giữa; camera + YOLO chạy ở thread riêng nên giao diện
@@ -205,7 +209,7 @@ Bấm vào cửa sổ camera rồi bấm phím `q` để thoát.
 | Vẽ polygon (v4) | Bấm “Vẽ polygon”, bấm 4 điểm quanh cũi, bấm “Xong polygon” | Vùng xanh đổi thành polygon, lưu lại khi mở app lần sau |
 | Ban đêm (v4) | Đổi giờ máy sang 23h, bước ra khỏi vùng | Báo sau ~2 giây thay vì 5 giây, màn hình có chữ “BAN DEM” |
 | Leo thang (v4) | Nhập Chat ID người 2, gây cảnh báo, **không** bấm “Đã nhận” | Sau 5 phút người 2 nhận được tin leo thang 1 lần |
-| Tiếng khóc (v4, tùy chọn) | Bật âm thanh, cho trẻ khóc / hét to liên tục vài giây | Nhận cảnh báo “tiếng khóc / kêu cứu” (cần cài tensorflow-hub + sounddevice trước) |
+| Tiếng khóc (v17, tùy chọn) | Bật âm thanh, cho trẻ khóc / hét to “cứu” liên tục 3 giây | Nhận cảnh báo “Tiếng khóc em bé” / “Tiếng kêu cứu” kèm voice 2–3 giây, lịch sử có chip “Âm thanh” (cần cài tensorflow-hub + sounddevice trước, bật mic trong Quyền riêng tư > Micro) |
 | Cúi nhặt đồ (chống báo nhầm) | Cúi xuống nhặt đồ rồi đứng lên ngay | Không báo té ngã (tư thế vẫn đứng, phiếu chưa đủ) |
 | Ra khỏi vùng | Bước ra khỏi khung xanh, giữ 5 giây | “ROI VUNG AN TOAN!” |
 | Ra khỏi khung hình (v4.1) | Đang ở trong vùng rồi bước ra khỏi khung hình camera (đi ra khỏi phòng), giữ 10 giây | Sau 10 giây không thấy người: “KHONG THAY NGUOI - ROI VUNG!” + Telegram |

@@ -190,6 +190,14 @@ DEFAULT_CONFIG = {
     "second_chat_id": "",
     "audio_enabled": False,
     "audio_threshold": 0.08,
+    # --- v17: nguong rieng khoc / keu cuu + do dai clip am thanh ---
+    # Nguong 0,5 la muc bao thu cho softmax YAMNet (diem thuong phan
+    # tan); neu khong bao gio kich hoat thi ha xuong 0,1-0,2 (xem
+    # TEST_REPORT_v17.md). audio_threshold cu (0,08) chi con la
+    # gia tri du phong khi config cu chua co 2 khoa moi.
+    "audio_cry_threshold": 0.5,
+    "audio_help_threshold": 0.5,
+    "audio_clip_seconds": 3,
     "night_start": 22,
     "night_end": 5,
     "night_out_time": 2.0,
@@ -276,6 +284,7 @@ RED = "#DC2626"
 
 def load_config():
     cfg = DEFAULT_CONFIG.copy()
+    loaded = {}
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -288,6 +297,15 @@ def load_config():
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
             cfg[k] = v
+    # v17: config cu chi co audio_threshold -> dung no lam nguong
+    # moi cho ca khoc va keu cuu (giu cach chinh cua user).
+    if isinstance(loaded, dict):
+        if ("audio_cry_threshold" not in loaded
+                and "audio_threshold" in loaded):
+            cfg["audio_cry_threshold"] = cfg["audio_threshold"]
+        if ("audio_help_threshold" not in loaded
+                and "audio_threshold" in loaded):
+            cfg["audio_help_threshold"] = cfg["audio_threshold"]
     try:
         z = [float(x) for x in cfg.get("safe_zone", [])]
         cfg["safe_zone"] = z if len(z) == 4 else list(DEFAULT_CONFIG["safe_zone"])
@@ -314,6 +332,18 @@ def load_config():
             cfg[key] = float(cfg.get(key, default))
         except Exception:
             cfg[key] = default
+    # v17: nguong am thanh moi (0,01-1) + do dai clip (1-10 giay).
+    for key, default in (("audio_cry_threshold", 0.5),
+                         ("audio_help_threshold", 0.5)):
+        try:
+            cfg[key] = max(0.01, min(1.0, float(cfg.get(key, default))))
+        except Exception:
+            cfg[key] = default
+    try:
+        cfg["audio_clip_seconds"] = max(
+            1, min(10, int(cfg.get("audio_clip_seconds", 3))))
+    except Exception:
+        cfg["audio_clip_seconds"] = 3
     for key, default in (("night_start", 22), ("night_end", 5)):
         try:
             cfg[key] = int(cfg.get(key, default)) % 24
@@ -506,6 +536,10 @@ class CameraApp:
         self._bed_zone = list(self._selected_camera().get("bed_zone", []))
         self._audio_monitor = None
         self.audio_text = tk.StringVar(value="Âm thanh: tắt")
+        # v17: dong ho muc on (cap nhat 1 lan / giay tu _poll_display).
+        self.audio_level_text = tk.StringVar(value="")
+        self._audio_bar = None
+        self._last_audio_level_update = 0.0
         self.night_text = tk.StringVar(value="")
         self._last_alert_text = {}
         self._last_alert_photo = {}
@@ -840,7 +874,7 @@ class CameraApp:
         ui_kit.make_label(hist, text="Lịch sử cảnh báo", kind="section").pack(
             anchor="w", padx=12, pady=(6, 2))
         # v13: chip loc lich su (chi loc hien thi, khong xoa muc nao).
-        # "Tiếng khóc" chi hien o "Tất cả" (am thanh tat mac dinh).
+        # v17: am thanh co chip rieng ("Âm thanh": khoc/keu cuu).
         _filter_options = (
             history_tools_mod.FILTER_LABELS
             if history_tools_mod is not None else [("Tất cả", "all")])
@@ -993,6 +1027,14 @@ class CameraApp:
                           kind="body").pack(anchor="w", padx=12, pady=2)
         ui_kit.make_label(status_card, textvariable=self.audio_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
+        # v17: dong ho muc on am thanh (chi chay khi dang nghe).
+        _audio_row = ttk.Frame(status_card, style="Card.TFrame")
+        _audio_row.pack(fill="x", padx=12, pady=(0, 2))
+        self._audio_bar = ui_kit.make_progress(_audio_row)
+        self._audio_bar.pack(side="left", fill="x", expand=True,
+                             padx=(0, 6))
+        ui_kit.make_label(_audio_row, textvariable=self.audio_level_text,
+                          kind="muted").pack(side="right")
         ui_kit.make_label(status_card, textvariable=self.health_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
         # v12: backend detector dang chay (Torch/ONNX) + imgsz.
@@ -1118,12 +1160,25 @@ class CameraApp:
 
         audio_body = self._collapsible(right, "Âm thanh")
         self.audio_var = tk.BooleanVar(value=bool(self.config.get("audio_enabled", False)))
-        ui_kit.make_switch(audio_body, "Bật phát hiện tiếng khóc / kêu cứu",
+        ui_kit.make_switch(audio_body, "🎤  Nghe tiếng khóc / kêu cứu",
                            self.audio_var).pack(anchor="w", padx=12, pady=2)
+        # v17: nguong rieng khoc / keu cuu + do dai clip gui kem.
+        self.entry_cry_threshold = self._entry_row(
+            audio_body, "Ngưỡng tiếng khóc (0,01-1):",
+            str(self.config.get("audio_cry_threshold", 0.5)))
+        self.entry_help_threshold = self._entry_row(
+            audio_body, "Ngưỡng kêu cứu (0,01-1):",
+            str(self.config.get("audio_help_threshold", 0.5)))
+        self.entry_clip_seconds = self._entry_row(
+            audio_body, "Clip âm thanh gửi kèm (giây):",
+            str(self.config.get("audio_clip_seconds", 3)))
         ui_kit.make_label(
             audio_body,
-            text="Âm thanh chỉ phân loại trên máy, không ghi file, không gửi đi. "
-                 "Cần cài thêm tensorflow-hub + sounddevice (xem README). "
+            text="Âm thanh chỉ phân loại trên máy. Khi báo động, app lưu clip ngắn "
+                 "2-3 giây và gửi kèm dạng voice qua Telegram. Cần cài thêm "
+                 "tensorflow-hub + sounddevice (xem README) và bật mic trong "
+                 "Cài đặt > Quyền riêng tư > Micro trên Windows. Ngưỡng 0,5 là "
+                 "mức bảo thủ — nếu không bao giờ kích hoạt, hạ xuống 0,1-0,2. "
                  "Thiếu thư viện thì app vẫn chạy, chỉ báo 'Âm thanh: tắt'.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
@@ -1673,6 +1728,25 @@ class CameraApp:
             self.config["telegram_chat_id"] = self.entry_chat.get().strip()
             self.config["second_chat_id"] = self.entry_second_chat.get().strip()
             self.config["audio_enabled"] = bool(self.audio_var.get())
+            # v17: nguong am thanh + do dai clip — sai so thi giu
+            # gia tri cu (khong chan luu cac cai dat khac).
+            try:
+                cry_thr = float(self.entry_cry_threshold.get())
+                self.config["audio_cry_threshold"] = max(
+                    0.01, min(1.0, cry_thr))
+            except Exception:
+                pass
+            try:
+                help_thr = float(self.entry_help_threshold.get())
+                self.config["audio_help_threshold"] = max(
+                    0.01, min(1.0, help_thr))
+            except Exception:
+                pass
+            try:
+                clip_s = int(self.entry_clip_seconds.get())
+                self.config["audio_clip_seconds"] = max(1, min(10, clip_s))
+            except Exception:
+                pass
             self.config["test_mode"] = bool(self.test_var.get())
             self.config["license_key"] = self.entry_license.get().strip()
             save_config(self.config)
@@ -1762,6 +1836,12 @@ class CameraApp:
         _set(self.entry_imgsz, self.config.get("imgsz", ""))
         _set(self.entry_conf, self.config.get("conf", ""))
         _set(self.entry_backend, self.config.get("detector_backend", "torch"))
+        _set(self.entry_cry_threshold,
+             self.config.get("audio_cry_threshold", 0.5))
+        _set(self.entry_help_threshold,
+             self.config.get("audio_help_threshold", 0.5))
+        _set(self.entry_clip_seconds,
+             self.config.get("audio_clip_seconds", 3))
         _set(self.entry_token, self.config.get("telegram_token", ""))
         _set(self.entry_chat, self.config.get("telegram_chat_id", ""))
         _set(self.entry_second_chat, self.config.get("second_chat_id", ""))
@@ -3028,19 +3108,28 @@ class CameraApp:
     # ---------- v4: am thanh / leo thang / bao KHAN ----------
     def _start_audio(self):
         """Bat giam sat am thanh neu nguoi dung bat trong cai dat.
-        Thieu model/mic thi bao loi nhe, app van chay binh thuong."""
+        Thieu model/mic thi bao loi nhe 1 lan, app van chay binh
+        thuong (khong thu lai lien tuc)."""
         self.audio_text.set("Âm thanh: tắt")
+        self.audio_level_text.set("")
         if not self.config.get("audio_enabled", False):
             return
         if audio_alert is None:
             self.audio_text.set("Âm thanh: tắt (thiếu module audio_alert)")
             log.warning("Khong tai duoc audio_alert, am thanh tat")
             return
+        # v17: nguong rieng khoc / keu cuu + clip am thanh gui kem.
         self._audio_monitor = audio_alert.AudioMonitor(
             on_cry=self._on_cry,
-            threshold=float(self.config.get("audio_threshold", 0.08)))
+            on_event=self._on_audio_event,
+            threshold=float(self.config.get("audio_threshold", 0.08)),
+            cry_threshold=float(
+                self.config.get("audio_cry_threshold", 0.5)),
+            help_threshold=float(
+                self.config.get("audio_help_threshold", 0.5)),
+            clip_seconds=int(self.config.get("audio_clip_seconds", 3)))
         if self._audio_monitor.start():
-            self.audio_text.set("Âm thanh: đang nghe (YAMNet)")
+            self.audio_text.set("Âm thanh: đang nghe • mức ồn: —")
             self.log("Đã bật phát hiện tiếng khóc / kêu cứu (YAMNet)")
         else:
             self.audio_text.set(
@@ -3049,16 +3138,50 @@ class CameraApp:
                         self._audio_monitor.status)
             self._audio_monitor = None
 
-    def _on_cry(self, score):
-        """Callback khi YAMNet phat hien khoc/keu cuu keo dai.
-        Gui canh bao kind 'cry' (co nut ack nhu cac loai khac)."""
+    def _on_audio_event(self, kind, score, clip_path=None):
+        """v17: callback khi YAMNet phat hien khoc/keu cuu du 3 cua so
+        1 giay lien tiep. Gui canh bao kind 'cry'/'help' qua
+        AlertManager (3 lan / 5 phut / ack nhu cac loai khac, khong
+        gan nguoi cu the), kem clip am thanh 2-3 giay dang voice
+        neu co. Goi tu thread am thanh -> _trigger_alert chi dung
+        AlertManager (thread-safe) nen goi truc tiep duoc."""
+        if kind not in ("cry", "help"):
+            kind = "cry"
+        name = ("tiếng khóc em bé" if kind == "cry" else "tiếng kêu cứu")
         frame = self.last_frame
-        text = (f"CANH BAO: Phat hien tieng khoc / keu cuu! "
+        text = (f"CANH BAO: Phat hien {name}! "
                 f"(diem YAMNet {score:.2f})")
-        # Gui tu thread am thanh -> dung queue de ve main thread an toan:
-        # _trigger_alert chi dung AlertManager (thread-safe) nen goi truc tiep duoc.
-        if self._trigger_alert("cry", text, frame):
-            self.log(f"Đã gửi cảnh báo tiếng khóc (điểm {score:.2f})")
+        if self._trigger_alert(kind, text, frame, voice_path=clip_path):
+            self.log(f"Đã gửi cảnh báo {name} (điểm {score:.2f})")
+
+    def _on_cry(self, score):
+        """Tuong thich AudioMonitor cu (chi truyen diem, khong co
+        kind/clip): coi nhu tieng khoc, khong kem clip."""
+        self._on_audio_event("cry", score, None)
+
+    def _refresh_audio_level(self):
+        """v17: cap nhat dong ho muc on + dong trang thai am thanh
+        (1 lan / giay, goi tu _poll_display). Mic tat / loi thi
+        de nguyen text loi luc khoi dong, chi dua thanh ve 0."""
+        mon = getattr(self, "_audio_monitor", None)
+        try:
+            if mon is None or not getattr(mon, "_running", False):
+                if self._audio_bar is not None:
+                    ui_kit.set_progress(self._audio_bar, 0.0)
+                return
+            try:
+                level = float(getattr(mon, "last_level", 0.0) or 0.0)
+            except Exception:
+                level = 0.0
+            if self._audio_bar is not None:
+                ui_kit.set_progress(self._audio_bar, level)
+            if audio_alert is not None:
+                label = audio_alert.level_label(level)
+                self.audio_text.set(
+                    f"Âm thanh: đang nghe • mức ồn: {label}")
+                self.audio_level_text.set(f"{level * 100:.0f}%")
+        except Exception:
+            pass
 
     def _escalation_sender(self, text, photo_path, kind, track_id=None):
         """Gui leo thang cho nguoi thu 2 (second_chat_id). v15: nut
@@ -3117,7 +3240,7 @@ class CameraApp:
                                         track_id=track_id)
 
     def _trigger_alert(self, kind, text, frame, track_id=None,
-                       count=True):
+                       count=True, voice_path=None):
         """Gui 1 dot canh bao qua AlertManager; neu gui duoc thi ghi them
         clip video + lich su + gui video qua Telegram (1 lan).
         v10: text duoc gan '[Ten camera] ' truoc (camera 1 mac dinh
@@ -3128,7 +3251,10 @@ class CameraApp:
         che do 1 DetectorState cu) — hanh vi giong het v14.
         v16: count=True thi dem su kien vao hoat dong ngay (chi khi
         dot that su duoc gui — manager da loc trung / cooldown).
-        Bao test goi count=False de khong lam dep so lieu hom nay."""
+        Bao test goi count=False de khong lam dep so lieu hom nay.
+        v17: voice_path = clip am thanh 2-3 giay (khoc/keu cuu),
+        gui 1 lan dang voice neu file ton tai; khong co clip thi
+        chi gui text + anh nhu cu (fallback)."""
         if self.manager is None:
             return False
         text = self._alert_prefix() + text
@@ -3166,6 +3292,14 @@ class CameraApp:
             threading.Thread(
                 target=telegram_alert.send_telegram_video,
                 args=(video_path,), daemon=True,
+                kwargs={"caption": text, "kind": kind,
+                        "track_id": track_id}).start()
+        # v17: clip am thanh gui kem 1 lan (khoc/keu cuu); file
+        # khong ton tai thi send_telegram_voice tu tra False.
+        if voice_path and telegram_alert is not None:
+            threading.Thread(
+                target=telegram_alert.send_telegram_voice,
+                args=(voice_path,), daemon=True,
                 kwargs={"caption": text, "kind": kind,
                         "track_id": track_id}).start()
         return True
@@ -4201,6 +4335,14 @@ class CameraApp:
         except Exception:
             pass
         self._check_escalations()
+        # v17: dong ho muc on am thanh — cap nhat toi da 1 lan / giay
+        # (vong lap _poll_display chay moi 30 ms).
+        try:
+            if time.time() - self._last_audio_level_update >= 1.0:
+                self._last_audio_level_update = time.time()
+                self._refresh_audio_level()
+        except Exception:
+            pass
         # v7: kiem tra suc khoe dinh ky (Telegram / mic / ping 6 gio).
         try:
             self._health_check_now()

@@ -34,6 +34,7 @@ KNOWN_KEYS = frozenset({
     "first_run_date", "trial_end_date",
     "long_lying_time", "escalation_minutes",
     "audio_enabled", "audio_threshold",
+    "audio_cry_threshold", "audio_help_threshold", "audio_clip_seconds",
     "night_start", "night_end", "night_out_time", "night_enhance",
     "safe_zone_polygon", "bed_zone",
     "test_mode", "missing_zone_time",

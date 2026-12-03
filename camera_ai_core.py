@@ -760,7 +760,8 @@ class AlertManager:
         # v15: moi trang thai key theo (kind, track_id) de 2 nguoi
         # khong lan nhau. track_id=None = canh bao khong gan nguoi.
         self.last_alert = {(k, None): 0.0 for k in
-                           ("fall", "zone", "inactive", "urgent", "cry")}
+                           ("fall", "zone", "inactive", "urgent", "cry",
+                            "help")}
         self._ack = {}
         self._lock = threading.Lock()
         os.makedirs(alerts_dir, exist_ok=True)
