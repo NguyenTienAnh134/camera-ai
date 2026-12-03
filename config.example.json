@@ -43,6 +43,7 @@
   "escalation_minutes": 5.0,
   "fall_time": 3.0,
   "first_run_date": "",
+  "trial_end_date": "",
   "frame_skip": 3,
   "health_camera_down_seconds": 60.0,
   "health_cooldown_minutes": 30.0,

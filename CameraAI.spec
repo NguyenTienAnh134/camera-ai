@@ -17,9 +17,9 @@
 #    thanh thi cai them 2 dong nay roi chay app.py tu source
 #    (xem requirements.txt + README).
 #  - console=False: khong hien cua so den khi chay app.
-#  - Khong co icon: repo chua co file .ico. Muon co icon thi dat
-#    file CameraAI.ico o goc repo roi them `icon='CameraAI.ico'`
-#    vao EXE ben duoi (xem TEST_REPORT_v11.md).
+#  - icon: assets/icon.ico (v13) — hien o taskbar / cua so /
+#    shortcut sau khi cai dat. assets/icon.png cung duoc gom vao
+#    datas de app hien icon nho o header (xem app.py _asset_path).
 #
 # File yolov8n.pt (~6 MB) KHONG gom vao .exe: de canh .exe luc
 # cai dat (script installer/CameraAI.iss se copy no vao cung
@@ -41,7 +41,11 @@ a = Analysis(
     ["app.py"],
     pathex=[],
     binaries=_ctk_binaries + _mp_binaries + _ul_binaries,
-    datas=_ctk_datas + _mp_datas + _ul_datas,
+    # v13: gom icon app vao goi (app doc o runtime qua _asset_path).
+    datas=_ctk_datas + _mp_datas + _ul_datas + [
+        ("assets/icon.png", "assets"),
+        ("assets/icon.ico", "assets"),
+    ],
     hiddenimports=_ctk_hidden + _mp_hidden + _ul_hidden + [
         "cv2",
         "PIL",
@@ -96,5 +100,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # icon="CameraAI.ico",  # them khi co file .ico (xem ghi chu tren)
+    icon="assets/icon.ico",  # v13: icon app (xem ghi chu tren)
 )

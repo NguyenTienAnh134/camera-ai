@@ -183,12 +183,12 @@ class _CTkSegmented:
     """Goi CTkSegmentedButton: command nhan gia tri (value), khong
     phai nhan hien thi (label). .set(value) chon theo gia tri."""
 
-    def __init__(self, parent, options, command):
+    def __init__(self, parent, options, command, height=40):
         self._label_to_value = {label: value for label, value in options}
         self._value_to_label = {value: label for label, value in options}
         self.widget = ctk.CTkSegmentedButton(
             parent, values=[label for label, _ in options],
-            command=self._on_select, height=40, corner_radius=10,
+            command=self._on_select, height=height, corner_radius=10,
             font=_ctk_font(11),
             selected_color=BLUE, selected_hover_color=BLUE_DARK)
         self._command = command
@@ -212,7 +212,7 @@ class _CTkSegmented:
 class _FallbackSegmented:
     """Fallback ttk: 3 nut thuong, nut dang chon noi bat hon."""
 
-    def __init__(self, parent, options, command):
+    def __init__(self, parent, options, command, height=40):
         self.frame = ttk.Frame(parent)
         self._command = command
         self._buttons = {}
@@ -243,13 +243,14 @@ class _FallbackSegmented:
         self.frame.grid(**kw)
 
 
-def make_segmented(parent, options, command):
+def make_segmented(parent, options, command, height=40):
     """Chon 1 trong n che do. options: [(nhan hien thi, gia tri)].
     command(value) duoc goi khi doi che do. Tra ve doi tuong co
-    .pack() / .set(gia tri)."""
+    .pack() / .set(gia tri). height: chieu cao nut (mac dinh 40;
+    v13: chip loc Lich su dung 28 de tiet kiem cho doc)."""
     if HAS_CTK:
-        return _CTkSegmented(parent, options, command)
-    return _FallbackSegmented(parent, options, command)
+        return _CTkSegmented(parent, options, command, height=height)
+    return _FallbackSegmented(parent, options, command, height=height)
 
 
 def make_scroll(parent, width=360):

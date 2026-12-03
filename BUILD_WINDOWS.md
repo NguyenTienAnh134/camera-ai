@@ -1,6 +1,6 @@
 # Đóng gói và thương mại hoá — Camera AI (Windows)
 
-## 1. Đóng gói thành file .exe + bộ cài đặt (v11)
+## 1. Đóng gói thành file .exe + bộ cài đặt (v11, icon v13)
 
 Trên máy Windows đã cài Python 3.11 và chạy được `python app.py`:
 
@@ -47,7 +47,14 @@ Giải thích các cờ trong spec:
    ```cmd
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss
    ```
-4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-11.0.0.exe`.
+4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-13.0.0.exe`.
+
+**v13 — icon app:** bộ cài đặt đã có icon riêng (`assets/icon.ico`,
+ảnh trái wizard `assets/wizard.bmp`). Script `.iss` tự copy
+`assets/icon.ico` + `assets/icon.png` vào thư mục cài đặt để app
+hiện icon ở header và taskbar; `CameraAI.spec` cũng nhúng icon vào
+`.exe`. Kiểm tra sau khi cài: icon Camera AI hiện ở Start Menu,
+Desktop (nếu chọn) và taskbar khi chạy app.
 
 Bộ cài đặt sẽ:
 - Cài app vào `C:\Program Files\CameraAI` (hoặc thư mục user chọn),

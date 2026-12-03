@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 import webbrowser
@@ -105,6 +106,18 @@ try:
 except Exception:
     updater_mod = None
 
+# v13: sao luu/khoi phuc cai dat + loc/xuat CSV lich su (thuan tuy,
+# khong can Tkinter).
+try:
+    import settings_backup as settings_backup_mod
+except Exception:
+    settings_backup_mod = None
+
+try:
+    import history_tools as history_tools_mod
+except Exception:
+    history_tools_mod = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
@@ -144,6 +157,10 @@ DEFAULT_CONFIG = {
     "telegram_chat_id": "",
     "license_key": "",
     "first_run_date": "",
+    # v13: ngay dung thu CUOI CUNG (first_run_date + 6 ngay), tinh
+    # 1 lan luc chay dau (license.ensure_first_run) — hien chinh
+    # xac o muc Ban quyen thay vi uoc luong.
+    "trial_end_date": "",
     # --- v4 ---
     "long_lying_time": 90.0,
     "escalation_minutes": 5.0,
@@ -166,6 +183,9 @@ DEFAULT_CONFIG = {
     # 416 o giua). conf: nguong tin cay YOLO (0.05-0.9).
     "imgsz": 640,
     "conf": 0.25,
+    # --- v12: backend detector (torch mac dinh; onnx can onnxruntime
+    # + file yolov8n.onnx). load_config chuan hoa ve torch/onnx.
+    "detector_backend": "torch",
     # calibration: ban hieu chinh do wizard luu (xem calibration.py).
     # calibration_done=False + calibration_skipped=False = lan dau
     # chay app se tu mo wizard (bo qua duoc).
@@ -339,10 +359,25 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+def _asset_path(name):
+    """Duong dan file trong thu muc assets/ (icon, anh wizard).
+    Chay tu source: canh app.py. Chay .exe PyInstaller: trong
+    sys._MEIPASS (assets duoc gom vao datas — xem CameraAI.spec).
+    Tra ve duong dan du khong ton tai (nguoi goi tu kiem tra)."""
+    base = getattr(sys, "_MEIPASS", None)
+    if not base:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "assets", name)
+
+
 class CameraApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Camera AI  -  Giam sat tre em va nguoi gia")
+        # v13: icon cua so (taskbar/title bar) tu assets/icon.ico,
+        # thieu file thi bo qua, khong bao gio crash app.
+        self._icon_photo = None
+        self._set_window_icon()
         # v7.1: cua so vua man hinh. v6 dung 1280x800 co dinh, cao hon
         # man hinh 1366x768 cua user nen phan duoi bi cat. Tinh theo
         # kich thuoc man hinh that, van giu 1280x780 o man hinh lon.
@@ -436,6 +471,12 @@ class CameraApp:
         self._eff_inactivity = 300.0
         self._eff_out = 5.0
         self.license_text = tk.StringVar(value="")
+        # v13: ngay het dung thu chinh xac (hien o muc Ban quyen).
+        self.trial_end_text = tk.StringVar(value="")
+        # v13: lich su dang hien sau khi loc (bam doi mo anh/clip
+        # theo danh sach nay, khong phai recent(20) tho).
+        self._history_filter = "all"
+        self._history_visible = []
         # v11: hien phien ban o header (canh pill dung thu).
         self.version_text = tk.StringVar(
             value="v" + (version_mod.VERSION if version_mod is not None else "?"))
@@ -587,6 +628,11 @@ class CameraApp:
         # ----- Header: ten app + pill ban dem + pill dung thu + nut theme -----
         header = ttk.Frame(main)
         header.pack(fill="x", pady=(0, 10))
+        # v13: icon app nho canh tieu de (chi khi doc duoc assets/icon.png).
+        self._header_icon = self._load_header_icon()
+        if self._header_icon is not None:
+            tk.Label(header, image=self._header_icon).pack(
+                side="left", padx=(0, 4))
         ui_kit.make_label(header, text="Camera AI", kind="title").pack(side="left")
         ui_kit.make_label(
             header, text="  Giám sát trẻ em và người già  •  Video chỉ xử lý trên máy",
@@ -713,6 +759,18 @@ class CameraApp:
         hist.pack(fill="x", pady=(4, 0))
         ui_kit.make_label(hist, text="Lịch sử cảnh báo", kind="section").pack(
             anchor="w", padx=12, pady=(6, 2))
+        # v13: chip loc lich su (chi loc hien thi, khong xoa muc nao).
+        # "Tiếng khóc" chi hien o "Tất cả" (am thanh tat mac dinh).
+        _filter_options = (
+            history_tools_mod.FILTER_LABELS
+            if history_tools_mod is not None else [("Tất cả", "all")])
+        self._history_segmented = ui_kit.make_segmented(
+            hist, _filter_options, command=self._set_history_filter,
+            # v13: chip loc gon (cao 28) de video khong bi co xuong
+            # duoi 200 px o man 1366x768 (xem _fit_video_height).
+            height=28)
+        self._history_segmented.pack(fill="x", padx=12, pady=(0, 2))
+        self._history_segmented.set("all")
         self.history_list = tk.Listbox(hist, height=6, font=("Segoe UI", 11),
                                        relief="flat", borderwidth=1)
         self.history_list.pack(fill="x", padx=12, pady=4)
@@ -730,15 +788,21 @@ class CameraApp:
         self.btn_digest = ui_kit.make_button(
             hist_row, text="📊  Gửi báo cáo hôm nay", kind="secondary",
             command=self.send_digest_now, height=36)
-        self.btn_digest.pack(side="left", fill="x", expand=True, padx=(2, 0))
+        self.btn_digest.pack(side="left", fill="x", expand=True, padx=2)
         self._digest_buttons.append(self.btn_digest)
-
-        # Nhat ky nam o cua so rieng (mo bang nut nay), khong chiem cho
-        # duoi video nhu v4.
+        # v13: xuat lich su DANG HIEN (sau khi loc) ra CSV mo bang Excel.
+        self.btn_history_csv = ui_kit.make_button(
+            hist_row, text="⬇  Xuất CSV", kind="secondary",
+            command=self._export_history_csv, height=36)
+        self.btn_history_csv.pack(side="left", fill="x", expand=True, padx=2)
+        # v13: nut Nhat ky chuyen vao hang nut Lich su (cung nhom thao
+        # tac lich su) thay vi 1 hang rieng duoi the — tiet kiem ~40 px
+        # chieu doc de video khong bi co xuong duoi 200 px o man
+        # 1366x768 (xem _fit_video_height). Ten bien giu nguyen.
         self._btn_log = ui_kit.make_button(
-            left, text="📋  Xem nhật ký", kind="secondary",
-            command=self._open_log_window)
-        self._btn_log.pack(fill="x", pady=(4, 0))
+            hist_row, text="📋  Xem nhật ký", kind="secondary",
+            command=self._open_log_window, height=36)
+        self._btn_log.pack(side="left", fill="x", expand=True, padx=(2, 0))
 
         # ----- Cot phai 360 px, cuon doc -----
         # v7.1: KHONG goi pack_propagate(False) o day. CTkScrollableFrame
@@ -877,6 +941,16 @@ class CameraApp:
             text="Không cử động mặc định 300 giây = 5 phút. Bật 'Chế độ test' để test "
                  "nhanh trong 30 giây, tắt đi khi dùng thật. YOLO mỗi 3 frame thì nhẹ CPU.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
+        # v13: sao luu / khoi phuc cai dat. File sao luu KHONG chua
+        # token Telegram / chat ID / ma ban quyen (xem settings_backup.py).
+        backup_row = ttk.Frame(settings_body, style="Card.TFrame")
+        backup_row.pack(fill="x", padx=12, pady=(4, 10))
+        ui_kit.make_button(backup_row, text="💾  Sao lưu cài đặt", kind="secondary",
+                           command=self._backup_settings).pack(
+            side="left", fill="x", expand=True, padx=(0, 2))
+        ui_kit.make_button(backup_row, text="📥  Khôi phục cài đặt", kind="secondary",
+                           command=self._restore_settings).pack(
+            side="left", fill="x", expand=True, padx=(2, 0))
 
         tele_body = self._collapsible(right, "Telegram")
         self.entry_token = self._entry_row(tele_body, "Token:", self.config["telegram_token"], show="*")
@@ -903,8 +977,14 @@ class CameraApp:
         ui_kit.make_button(lic_body, text="Kích hoạt mã", kind="confirm",
                            command=self.activate_license).pack(
             fill="x", padx=12, pady=4)
+        # v13: ngay ket thuc dung thu chinh xac (thay cho uoc luong).
         ui_kit.make_label(
-            lic_body, text="Dùng thử 7 ngày từ lần chạy đầu. Mã demo bắt đầu bằng CAMERA-AI-.",
+            lic_body, textvariable=self.trial_end_text,
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 2))
+        ui_kit.make_label(
+            lic_body, text="Dùng thử 7 ngày từ lần chạy đầu. Mã bản quyền mới dạng "
+                 "CAMERA-AI-XXXX-XXXX-XXXX-XXXX (có mã kiểm tra); "
+                 "mã demo cũ CAMERA-AI-... vẫn dùng được.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 4))
         # v11: kiem tra ban moi bang tay (tu dong kiem tra 1 lan /
         # ngay luc mo app; chi hien banner dan toi GitHub, app
@@ -971,9 +1051,11 @@ class CameraApp:
             # Chieu cao co dinh (khong tinh video + Lich su): thanh
             # chuyen camera (nut 32 px + pady 4) + nut MO CAMERA
             # (pady 6) + trang thai (pady 6+6) + 3 chip (pady 2) +
-            # nut Nhat ky (pady 4) + the Lich su (pady 4) + Canvas
-            # trong the video (pady 6+6). So phai khop voi pady that
-            # o build_ui, khong thi video tinh sai chieu cao.
+            # the Lich su (pady 4) + Canvas trong the video
+            # (pady 6+6). Nut Nhat ky o v13 nam TRONG the Lich su
+            # nen chieu cao cua no tinh trong "chrome" cua the, khong
+            # tinh o day nua. So phai khop voi pady that o build_ui,
+            # khong thi video tinh sai chieu cao.
             cam_bar_h = 0
             if getattr(self, "_cam_bar", None) is not None:
                 cam_bar_h = self._cam_bar.winfo_reqheight() + 4
@@ -984,7 +1066,6 @@ class CameraApp:
                 + self.btn_start_big.winfo_reqheight() + 6
                 + self._status_row.winfo_reqheight() + 12
                 + self._chips_row.winfo_reqheight() + 2
-                + self._btn_log.winfo_reqheight() + 4
                 + 4  # pady tren cua the Lich su
                 + 12)  # pady cua Canvas trong the video
             budget = left_h - fixed  # danh cho video + the Lich su
@@ -1155,7 +1236,9 @@ class CameraApp:
             sel = self.history_list.curselection()
             if not sel:
                 return
-            entries = self.history.recent(20)
+            # v13: mo theo danh sach DANG HIEN (sau khi loc), khong
+            # phai recent(20) tho — neu khong se mo nham muc.
+            entries = getattr(self, "_history_visible", None) or self.history.recent(20)
             if sel[0] >= len(entries):
                 return
             e = entries[sel[0]]
@@ -1349,22 +1432,99 @@ class CameraApp:
             except Exception:
                 pass
 
+    # ---------- v13: icon cua so + icon header ----------
+    def _set_window_icon(self):
+        """Icon taskbar/title bar tren Windows tu assets/icon.ico
+        (uu tien .ico), roi moi toi icon.png. Thieu file / loi thi
+        bo qua im lang — app khong bao gio crash vi icon."""
+        try:
+            ico = _asset_path("icon.ico")
+            if os.path.exists(ico):
+                try:
+                    self.root.iconbitmap(ico)
+                    return
+                except Exception:
+                    pass
+            if Image is not None and ImageTk is not None:
+                png = _asset_path("icon.png")
+                if os.path.exists(png):
+                    photo = ImageTk.PhotoImage(Image.open(png))
+                    self._icon_photo = photo  # giu tham chieu, khoi GC
+                    self.root.iconphoto(True, photo)
+        except Exception:
+            pass
+
+    def _load_header_icon(self):
+        """Anh icon 32x32 canh tieu de 'Camera AI' o header.
+        Tra ve PhotoImage hoac None (thieu Pillow/file thi an)."""
+        try:
+            if Image is None or ImageTk is None:
+                return None
+            png = _asset_path("icon.png")
+            if not os.path.exists(png):
+                return None
+            img = Image.open(png).resize((32, 32), Image.LANCZOS)
+            self._icon_photo = ImageTk.PhotoImage(img)
+            return self._icon_photo
+        except Exception:
+            return None
+
     def _update_license_label(self):
         if license_mod is None:
             self.license_text.set("")
             return
         self.license_text.set(license_mod.license_label(self.config))
+        # v13: ngay het dung thu chinh xac o muc Ban quyen.
+        try:
+            self.trial_end_text.set(license_mod.trial_end_label(self.config))
+        except Exception:
+            pass
+
+    def _set_history_filter(self, value):
+        """Chip loc lich su doi -> ve lai danh sach (v13)."""
+        self._history_filter = value or "all"
+        self.refresh_history()
 
     def refresh_history(self):
         try:
+            entries = self.history.recent(20)
+            # v13: loc theo chip dang chon; luu danh sach dang hien
+            # de bam doi mo dung anh/clip cua dong do.
+            if history_tools_mod is not None:
+                entries = history_tools_mod.filter_history(
+                    entries, getattr(self, "_history_filter", "all"))
+            self._history_visible = entries
             self.history_list.delete(0, "end")
-            for e in self.history.recent(20):
+            for e in entries:
                 hh = e.get('time', '').split()[-1] if e.get('time') else ""
                 self.history_list.insert(
                     "end",
                     f"{hh:<9} {e.get('kind', ''):<9} {e.get('text', '')}")
         except Exception as e:
             log.warning("Khong doc duoc lich su: %s", e)
+
+    def _export_history_csv(self):
+        """Xuat lich su DANG HIEN (sau khi loc) ra file CSV (v13).
+        File utf-8-sig de Excel tren Windows mo dung tieng Viet."""
+        if history_tools_mod is None:
+            messagebox.showerror("Lỗi", "Không tải được module lịch sử.")
+            return
+        try:
+            path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV (Excel)", "*.csv"), ("Tất cả", "*.*")],
+                initialfile="camera-ai-lich-su.csv",
+                title="Xuất lịch sử cảnh báo ra CSV")
+            if not path:
+                return
+            n = history_tools_mod.export_history_csv(
+                getattr(self, "_history_visible", []) or [], path)
+            messagebox.showinfo("Thành công",
+                                f"Đã xuất {n} mục lịch sử ra:\n{path}")
+            self.log(f"Da xuat lich su ra CSV: {n} muc")
+        except Exception as e:
+            log.warning("Loi xuat CSV lich su: %s", e)
+            messagebox.showerror("Lỗi", f"Không xuất được CSV: {e}")
 
     def open_alerts_folder(self):
         path = os.path.abspath("alerts")
@@ -1411,6 +1571,93 @@ class CameraApp:
             log.warning("Loi luu cai dat: %s", e)
             messagebox.showerror("Loi", f"Khong luu duoc cai dat: {e}")
             return False
+
+    # ---------- v13: sao luu / khoi phuc cai dat ----------
+    def _backup_settings(self):
+        """Xuat cai dat ra file JSON — KHONG gom token Telegram,
+        chat ID, ma ban quyen (xem settings_backup.py)."""
+        if settings_backup_mod is None:
+            messagebox.showerror("Lỗi", "Không tải được module sao lưu.")
+            return
+        try:
+            path = filedialog.asksaveasfilename(
+                defaultextension=".json",
+                filetypes=[("JSON", "*.json"), ("Tất cả", "*.*")],
+                initialfile="camera-ai-backup.json",
+                title="Sao lưu cài đặt Camera AI")
+            if not path:
+                return
+            data = settings_backup_mod.export_settings(self.config)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            messagebox.showinfo(
+                "Thành công",
+                "Đã sao lưu cài đặt (KHÔNG gồm token Telegram, "
+                "chat ID và mã bản quyền).\n"
+                f"File: {path}")
+            self.log(f"Da sao luu cai dat ra {path}")
+        except Exception as e:
+            log.warning("Loi sao luu cai dat: %s", e)
+            messagebox.showerror("Lỗi", f"Không sao lưu được: {e}")
+
+    def _restore_settings(self):
+        """Nhap cai dat tu file sao luu. Token Telegram + ma ban quyen
+        tren may nay LUON giu nguyen (file sao luu khong chua chung)."""
+        if settings_backup_mod is None:
+            messagebox.showerror("Lỗi", "Không tải được module sao lưu.")
+            return
+        try:
+            path = filedialog.askopenfilename(
+                filetypes=[("JSON", "*.json"), ("Tất cả", "*.*")],
+                title="Khôi phục cài đặt Camera AI")
+            if not path:
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                backup = json.load(f)
+            self.config = settings_backup_mod.import_settings(
+                backup, self.config)
+            save_config(self.config)
+            self._refresh_settings_entries()
+            messagebox.showinfo(
+                "Thành công",
+                "Đã khôi phục cài đặt.\n"
+                "Token Telegram và mã bản quyền trên máy này được "
+                "giữ nguyên. Khởi động lại app để áp dụng hết.")
+            self.log(f"Da khoi phuc cai dat tu {path}")
+        except Exception as e:
+            log.warning("Loi khoi phuc cai dat: %s", e)
+            messagebox.showerror("Lỗi", f"Không khôi phục được: {e}")
+
+    def _refresh_settings_entries(self):
+        """Nap lai cac o nhap cai dat tu self.config (sau khi khoi
+        phuc tu file sao luu). Khong luu file, khong doi trang
+        thai chay."""
+        def _set(entry, value):
+            try:
+                entry.delete(0, "end")
+                entry.insert(0, str(value))
+            except Exception:
+                pass
+        _set(self.entry_fall, self.config.get("fall_time", ""))
+        _set(self.entry_out, self.config.get("out_time", ""))
+        _set(self.entry_inactive, self.config.get("inactivity_time", ""))
+        _set(self.entry_skip, self.config.get("frame_skip", ""))
+        _set(self.entry_imgsz, self.config.get("imgsz", ""))
+        _set(self.entry_conf, self.config.get("conf", ""))
+        _set(self.entry_backend, self.config.get("detector_backend", "torch"))
+        _set(self.entry_token, self.config.get("telegram_token", ""))
+        _set(self.entry_chat, self.config.get("telegram_chat_id", ""))
+        _set(self.entry_second_chat, self.config.get("second_chat_id", ""))
+        _set(self.entry_license, self.config.get("license_key", ""))
+        try:
+            self.test_var.set(bool(self.config.get("test_mode", False)))
+            self.alarm_var.set(bool(self.config.get("alarm_sound", True)))
+            self.record_var.set(bool(self.config.get("record_video", True)))
+            self.audio_var.set(bool(self.config.get("audio_enabled", False)))
+        except Exception:
+            pass
+        self._update_license_label()
+        self._update_telegram_label()
 
     def activate_license(self):
         key = self.entry_license.get().strip()

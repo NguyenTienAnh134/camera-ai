@@ -1,0 +1,90 @@
+# settings_backup.py — Sao luu / khoi phuc cai dat Camera AI (v13).
+#
+# Quy tac AN TOAN (khong bao gio duoc pha):
+# - File sao luu KHONG bao gio chua bi mat: token Telegram, chat_id
+#   (nguoi 1 + nguoi 2) va ma ban quyen. File nay user co the gui
+#   cho nguoi khac / luu len mang, nen lo bi mat = mat quyen dieu
+#   khien app + mat key da mua.
+# - Khoi phuc: chi nhan khoa da biet (trong KNOWN_KEYS), bo qua khoa
+#   la, va KHONG BAO GIO ghi de bi mat hien tai — token/key tren may
+#   van giu nguyen du file sao luu co chua chung (phong thu sau).
+#
+# Ham thuan tuy -> test duoc headless, khong can Tkinter / file that.
+# app.py goi 2 ham nay tu nut "Sao lưu cài đặt" / "Khôi phục cài đặt"
+# (xem app.py _backup_settings / _restore_settings).
+import copy
+from datetime import datetime
+
+BACKUP_FORMAT = "camera-ai-backup"
+BACKUP_VERSION = 1
+
+# Bi mat — loai khoi file sao luu, khong bao gio ghi de khi khoi phuc.
+SECRET_KEYS = frozenset({
+    "telegram_token",
+    "telegram_chat_id",
+    "second_chat_id",
+    "license_key",
+})
+
+# Khoa cai dat duoc phep sao luu / khoi phuc — phai khop
+# DEFAULT_CONFIG trong app.py (test test_polish_v13.py kiem tra).
+KNOWN_KEYS = frozenset({
+    "fall_time", "out_time", "inactivity_time", "frame_skip",
+    "alarm_sound", "record_video", "theme", "safe_zone",
+    "first_run_date", "trial_end_date",
+    "long_lying_time", "escalation_minutes",
+    "audio_enabled", "audio_threshold",
+    "night_start", "night_end", "night_out_time",
+    "safe_zone_polygon", "bed_zone",
+    "test_mode", "missing_zone_time",
+    "imgsz", "conf", "calibration", "calibration_done",
+    "calibration_skipped",
+    "health_enabled", "health_camera_down_seconds",
+    "health_cooldown_minutes", "health_ping_hours",
+    "digest_enabled", "digest_hour", "last_digest_date",
+    "cameras", "update_check_enabled", "last_update_check_date",
+    "detector_backend",
+})
+
+
+def export_settings(config):
+    """config (dict) -> dict san sang ghi JSON.
+    Chi giu khoa da biet, LOAI BO toan bo bi mat. Khong sua config goc."""
+    cfg = config or {}
+    settings = {}
+    for key in sorted(KNOWN_KEYS):
+        if key in cfg:
+            settings[key] = copy.deepcopy(cfg[key])
+    return {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "app": "Camera AI",
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "settings": settings,
+    }
+
+
+def import_settings(backup, current):
+    """Ghep file sao luu vao config hien tai, tra ve config MOI
+    (khong sua dict goc). Quy tac:
+    - backup phai la dict; chap nhan ca dang moi {"settings": {...}}
+      va dang phang {...} (tuong thich).
+    - Chi nhan khoa trong KNOWN_KEYS, bo qua khoa la.
+    - Bi mat trong current LUON giu nguyen, du backup co chua.
+    - backup loi / khong phai dict -> tra ban sao cua current."""
+    result = dict(current or {})
+    if not isinstance(backup, dict):
+        return result
+    settings = backup.get("settings")
+    if not isinstance(settings, dict):
+        # Dang phang: toan bo dict la settings (bo qua khoa meta).
+        settings = {k: v for k, v in backup.items()
+                    if k not in ("format", "version", "app", "exported_at")}
+    for key, value in settings.items():
+        if key in KNOWN_KEYS and key not in SECRET_KEYS:
+            result[key] = copy.deepcopy(value)
+    # Phong thu sau: bi mat hien tai khong bao gio bi ghi de.
+    for key in SECRET_KEYS:
+        if key in (current or {}):
+            result[key] = current[key]
+    return result
