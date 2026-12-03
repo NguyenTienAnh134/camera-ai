@@ -54,6 +54,8 @@ KNOWN_KEYS = frozenset({
     "quiet_mute_kinds",
     # v20: ve sinh du lieu — so ngay giu lai (1-365).
     "activity_keep_days", "alert_media_keep_days",
+    # v21: phien ban dinh dang config (de migrate co chu dich).
+    "config_version",
 })
 
 

@@ -43,6 +43,7 @@
     }
   ],
   "conf": 0.25,
+  "config_version": 21,
   "detector_backend": "torch",
   "digest_enabled": true,
   "digest_hour": 21,

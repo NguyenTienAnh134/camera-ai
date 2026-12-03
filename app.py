@@ -14,6 +14,7 @@
 # Thuong mai v3 giu nguyen: dung thu 7 ngay + ma CAMERA-AI- (license.py).
 #
 # Chay:  python app.py   (venv da cai requirements.txt, Python 3.11)
+import copy
 import json
 import logging
 import os
@@ -58,6 +59,13 @@ try:
     import telegram_alert
 except Exception:
     telegram_alert = None
+
+# v21: huong dan ket noi Telegram tung buoc (thuan tuy, khong can
+# Tkinter; wizard UI o cuoi file dung ham trong module nay).
+try:
+    import telegram_setup as telegram_setup_mod
+except Exception:
+    telegram_setup_mod = None
 
 try:
     import audio_alert
@@ -181,6 +189,11 @@ except Exception:
         print("\a")
 
 CONFIG_FILE = "config.json"
+# v21: phien ban dinh dang config (de vong sau migrate co chu dich).
+# load_config luon dong dau so nay khi doc xong — config cu (v3-v20)
+# khong co khoa nay se duoc dong dau 21 sau khi da cung co kieu.
+CONFIG_VERSION = 21
+
 DEFAULT_CONFIG = {
     "fall_time": 3.0,
     "out_time": 5.0,
@@ -298,6 +311,8 @@ DEFAULT_CONFIG = {
     # Sua truc tiep trong config.json neu muon doi (1-365 ngay).
     "activity_keep_days": 30,
     "alert_media_keep_days": 30,
+    # --- v21: phien ban dinh dang config (xem CONFIG_VERSION o tren) ---
+    "config_version": 21,
 }
 
 THEMES = {
@@ -322,6 +337,29 @@ GREEN_DARK = "#15803D"
 RED = "#DC2626"
 
 
+def _config_value_ok(value, default):
+    """True neu value dung kieu cua default (v21). bool/int phan
+    biet ro (bool la lop con cua int trong Python). Chuoi so ("3.0")
+    cho khoa so la SAI kieu — ve mac dinh thay vi tu chuyen (config
+    sua tay sai kieu khong duoc am tham chap nhan).
+    Rieng khoa bool: giu quy uoc cu cua app — bool(x) (chuoi "yes",
+    so 1 van thanh True, test v18 khoa lai); chi list / dict /
+    None / float moi la sai kieu va ve mac dinh."""
+    if isinstance(default, bool):
+        return isinstance(value, (bool, int, str))
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(default, float):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, str):
+        return isinstance(value, str)
+    if isinstance(default, list):
+        return isinstance(value, list)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
+    return value is None or type(value) is type(default)
+
+
 def load_config():
     cfg = DEFAULT_CONFIG.copy()
     loaded = {}
@@ -337,6 +375,26 @@ def load_config():
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
             cfg[k] = v
+    # v21: cung co kieu du lieu — config cu / sua tay sai kieu
+    # (chuoi cho khoa so, so cho khoa bool, chuoi cho khoa list...)
+    # thi ve mac dinh + ghi log canh bao, KHONG BAO GIO crash vi
+    # config hong. Chay truoc cac buoc chuan hoa ben duoi (no chi
+    # xu ly gia tri hop le / kep khoang).
+    for k, v in list(DEFAULT_CONFIG.items()):
+        if k in ("cameras", "config_version"):
+            continue  # cameras: None/list do normalize_cameras xu ly;
+            # config_version: dong dau o cuoi ham.
+        if k not in cfg or _config_value_ok(cfg[k], v):
+            continue
+        log.warning("Config sai kieu: %s=%r, dung mac dinh %r", k, cfg[k], v)
+        cfg[k] = copy.deepcopy(v)
+    # v21: cameras chi nhan None (chuyen tu 1 camera cu) hoac list;
+    # kieu khac (chuoi/dict...) thi ve None de normalize xu ly.
+    if cfg.get("cameras") is not None and not isinstance(
+            cfg.get("cameras"), list):
+        log.warning("Config sai kieu: cameras=%r, dung mac dinh None",
+                    cfg.get("cameras"))
+        cfg["cameras"] = None
     # v17: config cu chi co audio_threshold -> dung no lam nguong
     # moi cho ca khoc va keu cuu (giu cach chinh cua user).
     if isinstance(loaded, dict):
@@ -480,6 +538,10 @@ def load_config():
         }]
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
+    # v21: dong dau phien ban config hien tai (config cu khong co
+    # khoa nay se duoc dong dau 21 — vong sau co the migrate theo
+    # so nay thay vi doan theo khoa nao con/thieu).
+    cfg["config_version"] = CONFIG_VERSION
     return cfg
 
 
@@ -637,7 +699,7 @@ class CameraApp:
         self.version_text = tk.StringVar(
             value="v" + (version_mod.VERSION if version_mod is not None else "?"))
         # --- v5 ---
-        self.telegram_text = tk.StringVar(value="Telegram: ○ Chưa cấu hình")
+        self.telegram_text = tk.StringVar(value="Telegram: ○ Chưa kết nối")
         self.night_badge_text = tk.StringVar(value="")
         self._sections = {}       # the thu gon: title -> (body, nut, mo?)
         self._chips = {}          # chip dem nguoc: key -> (frame, label, bar, nhan)
@@ -1259,6 +1321,12 @@ class CameraApp:
         ui_kit.make_button(tele_row, text="Test Telegram", kind="secondary",
                            command=self.test_telegram).pack(
             side="left", fill="x", expand=True, padx=(4, 0))
+        # v21: huong dan ket noi Telegram tung buoc — nhap token ->
+        # lay Chat ID tu dong -> gui tin thu. Khong can sua file tay.
+        ui_kit.make_button(tele_body, text="🔗  Kết nối Telegram (hướng dẫn từng bước)",
+                           kind="confirm",
+                           command=self._open_telegram_wizard).pack(
+            fill="x", padx=12, pady=(0, 10))
 
         lic_body = self._collapsible(right, "Bản quyền")
         self.entry_license = self._entry_row(lic_body, "Mã bản quyền:", self.config.get("license_key", ""))
@@ -1572,12 +1640,27 @@ class CameraApp:
         except Exception:
             pass
 
+    def _telegram_configured(self):
+        """True neu config da co token + chat_id (v21). Nguon su that
+        la config cua app, khong doc file ngoai — de test_alert /
+        wizard biet co nen gui that hay chi bao tren man hinh."""
+        return bool(self.config.get("telegram_token")
+                    and self.config.get("telegram_chat_id"))
+
     def _update_telegram_label(self):
-        """Dong trang thai Telegram o the Trang thai (cot phai)."""
-        if self.config.get("telegram_token") and self.config.get("telegram_chat_id"):
-            self.telegram_text.set("Telegram: ● Đã kết nối")
+        """Dong trang thai Telegram o the Trang thai (cot phai).
+        v21: hien ca chat ID da an bot (chat 5722…) de user biet
+        dang gui ve dung nguoi."""
+        if self._telegram_configured():
+            chat_id = str(self.config.get("telegram_chat_id"))
+            if telegram_setup_mod is not None:
+                masked = telegram_setup_mod.mask_chat_id(chat_id)
+            else:
+                masked = chat_id[:4] + "…" if len(chat_id) > 4 else chat_id
+            self.telegram_text.set(
+                f"Telegram: ● Đã kết nối (chat {masked})")
         else:
-            self.telegram_text.set("Telegram: ○ Chưa cấu hình")
+            self.telegram_text.set("Telegram: ○ Chưa kết nối")
 
     # ---------- Cua so Nhat ky rieng — v5 ----------
     def _open_log_window(self):
@@ -2165,6 +2248,424 @@ class CameraApp:
         else:
             messagebox.showerror("Loi", "Chua gui duoc. Kiem tra Token / Chat ID va mang.")
             self.log("Test Telegram that bai (thieu token/chat_id hoac loi mang)")
+
+    # ---------- v21: huong dan ket noi Telegram tung buoc ----------
+    # Wizard 3 buoc: 1) dan token BotFather (kiem tra dinh dang) ->
+    # 2) lay Chat ID tu dong tu getUpdates (chon trong danh sach hoac
+    # go tay) -> 3) gui tin thu (+ anh khung hinh neu co) roi luu.
+    # Token chi luu vao config.json tren may user khi user bam
+    # "Luu va dong" sau khi gui thu thanh cong — khong bao gio ghi
+    # vao file nao khac, khong in token ra log.
+    def _open_telegram_wizard(self):
+        """Mo cua so wizard ket noi Telegram. Da mo roi thi dua len
+        truoc thay vi mo cua so moi."""
+        if telegram_setup_mod is None:
+            messagebox.showerror(
+                "Lỗi", "Không tải được module telegram_setup.py.")
+            return
+        existing = getattr(self, "_tgwiz", None)
+        if existing is not None:
+            try:
+                if existing["win"].winfo_exists():
+                    existing["win"].lift()
+                    existing["win"].focus_set()
+                    return
+            except Exception:
+                pass
+            self._tgwiz = None
+        win = ui_kit.make_toplevel(self.root)
+        win.title("Kết nối Telegram — Camera AI")
+        win.geometry("560x620")
+        wiz = {
+            "win": win, "step": 1,
+            "token": tk.StringVar(
+                value=self.config.get("telegram_token", "")),
+            "manual_chat": tk.StringVar(
+                value=self.config.get("telegram_chat_id", "")),
+            "chats": [], "selected": None, "chat_id": "",
+            "tested": False,
+            # Hang doi nhan ket qua tu thread chay nen — luong UI
+            # doc qua _tgwiz_poll (giong wizard hieu chinh camera),
+            # khong goi win.after tu thread chay nen.
+            "queue": queue.Queue(maxsize=2),
+        }
+        self._tgwiz = wiz
+        win.protocol("WM_DELETE_WINDOW", self._tgwiz_close)
+
+        def _wrap(widget, px=520):
+            """Nhan huong dan dai: bat xuong dong trong cua so 560 px,
+            tranh bi cat chu o me phai (loi thay o smoke v21 lan 1)."""
+            try:
+                widget.configure(wraplength=px)
+            except Exception:
+                pass
+            return widget
+
+        ui_kit.make_label(win, text="Kết nối Telegram", kind="title").pack(
+            anchor="w", padx=16, pady=(12, 0))
+        _wrap(ui_kit.make_label(
+            win,
+            text="3 bước — không cần sửa file tay. Token chỉ lưu trên "
+                 "máy này (config.json, đã ẩn khỏi GitHub).",
+            kind="muted")).pack(anchor="w", padx=16, pady=2)
+
+        # --- Buoc 1: token ---
+        f1 = tk.Frame(win)
+        wiz["frames"] = {1: f1}
+        ui_kit.make_label(f1, text="Bước 1/3 — Nhập token của bot",
+                          kind="section").pack(anchor="w", padx=16, pady=(10, 2))
+        _wrap(ui_kit.make_label(
+            f1,
+            text="Mở Telegram trên điện thoại, tìm @BotFather, gửi /newbot, "
+                 "đặt tên cho bot, rồi chép token BotFather trả về và dán "
+                 "vào đây.",
+            kind="muted")).pack(anchor="w", padx=16, pady=2)
+        wiz["entry_token"] = ui_kit.make_entry(f1, show="*", width=420)
+        wiz["entry_token"].pack(fill="x", padx=16, pady=6)
+        wiz["entry_token"].insert(0, wiz["token"].get())
+        wiz["err1"] = tk.StringVar(value="")
+        _wrap(ui_kit.make_label(f1, textvariable=wiz["err1"],
+                          kind="muted")).pack(anchor="w", padx=16, pady=2)
+        row1 = tk.Frame(f1)
+        row1.pack(fill="x", padx=16, pady=8)
+        ui_kit.make_button(row1, text="📖  Mở hướng dẫn BotFather",
+                           kind="secondary",
+                           command=lambda: webbrowser.open(
+                               telegram_setup_mod.BOTFATHER_URL)).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        ui_kit.make_button(row1, text="Tiếp tục →", kind="confirm",
+                           command=self._tgwiz_next_from_step1).pack(
+            side="left", fill="x", expand=True, padx=(4, 0))
+
+        # --- Buoc 2: Chat ID ---
+        f2 = tk.Frame(win)
+        wiz["frames"][2] = f2
+        ui_kit.make_label(f2, text="Bước 2/3 — Chọn chat nhận cảnh báo",
+                          kind="section").pack(anchor="w", padx=16, pady=(10, 2))
+        _wrap(ui_kit.make_label(
+            f2,
+            text="Trước hết, mở Telegram và gửi /start cho bot vừa tạo "
+                 "(hoặc nhắn 1 tin bất kỳ cho bot), rồi bấm nút dưới "
+                 "để app tự tìm chat của bạn.",
+            kind="muted")).pack(anchor="w", padx=16, pady=2)
+        wiz["btn_fetch"] = ui_kit.make_button(
+            f2, text="🔍  Lấy Chat ID tự động", kind="confirm",
+            command=self._tgwiz_fetch_chats)
+        wiz["btn_fetch"].pack(fill="x", padx=16, pady=6)
+        wiz["status2"] = tk.StringVar(value="")
+        _wrap(ui_kit.make_label(f2, textvariable=wiz["status2"],
+                          kind="muted")).pack(anchor="w", padx=16, pady=2)
+        wiz["chat_list"] = tk.Listbox(f2, height=6)
+        wiz["chat_list"].pack(fill="x", padx=16, pady=4)
+        wiz["chat_list"].bind("<<ListboxSelect>>",
+                              self._tgwiz_on_chat_select)
+        ui_kit.make_label(f2, text="Hoặc nhập Chat ID tay:",
+                          kind="muted").pack(anchor="w", padx=16, pady=2)
+        wiz["entry_chat"] = ui_kit.make_entry(f2, width=420)
+        wiz["entry_chat"].pack(fill="x", padx=16, pady=2)
+        wiz["entry_chat"].insert(0, wiz["manual_chat"].get())
+        wiz["err2"] = tk.StringVar(value="")
+        _wrap(ui_kit.make_label(f2, textvariable=wiz["err2"],
+                          kind="muted")).pack(anchor="w", padx=16, pady=2)
+        row2 = tk.Frame(f2)
+        row2.pack(fill="x", padx=16, pady=8)
+        ui_kit.make_button(row2, text="← Quay lại", kind="secondary",
+                           command=lambda: self._tgwiz_show_step(1)).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        ui_kit.make_button(row2, text="Tiếp tục →", kind="confirm",
+                           command=self._tgwiz_next_from_step2).pack(
+            side="left", fill="x", expand=True, padx=(4, 0))
+
+        # --- Buoc 3: gui thu ---
+        f3 = tk.Frame(win)
+        wiz["frames"][3] = f3
+        ui_kit.make_label(f3, text="Bước 3/3 — Gửi tin thử",
+                          kind="section").pack(anchor="w", padx=16, pady=(10, 2))
+        wiz["summary"] = tk.StringVar(value="")
+        _wrap(ui_kit.make_label(f3, textvariable=wiz["summary"],
+                          kind="body")).pack(anchor="w", padx=16, pady=2)
+        _wrap(ui_kit.make_label(
+            f3,
+            text="App sẽ gửi 1 tin nhắn thử (kèm ảnh khung hình hiện tại "
+                 "nếu camera đang chạy) về chat đã chọn. Gửi được thì "
+                 "bấm Lưu — token và Chat ID mới được lưu vào máy.",
+            kind="muted")).pack(anchor="w", padx=16, pady=2)
+        wiz["btn_send"] = ui_kit.make_button(
+            f3, text="📤  Gửi tin thử", kind="confirm",
+            command=self._tgwiz_send_test)
+        wiz["btn_send"].pack(fill="x", padx=16, pady=6)
+        wiz["result3"] = tk.StringVar(value="")
+        _wrap(ui_kit.make_label(f3, textvariable=wiz["result3"],
+                          kind="muted")).pack(anchor="w", padx=16, pady=2)
+        row3 = tk.Frame(f3)
+        row3.pack(fill="x", padx=16, pady=8)
+        ui_kit.make_button(row3, text="← Quay lại", kind="secondary",
+                           command=lambda: self._tgwiz_show_step(2)).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        wiz["btn_save"] = ui_kit.make_button(
+            row3, text="💾  Lưu và đóng", kind="confirm",
+            command=self._tgwiz_save)
+        wiz["btn_save"].pack(side="left", fill="x", expand=True, padx=(4, 0))
+        wiz["btn_save"].configure(state="disabled")
+
+        self._tgwiz_show_step(1)
+
+    def _tgwiz_close(self):
+        """Dong cua so wizard (khong luu gi — token/Chat ID chi luu
+        khi user bam 'Luu va dong' o buoc 3)."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        self._tgwiz = None
+        try:
+            wiz["win"].destroy()
+        except Exception:
+            pass
+
+    def _tgwiz_show_step(self, step):
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        wiz["step"] = step
+        for num, frame in wiz["frames"].items():
+            try:
+                if num == step:
+                    frame.pack(fill="both", expand=True)
+                else:
+                    frame.pack_forget()
+            except Exception:
+                pass
+
+    def _tgwiz_next_from_step1(self):
+        """Buoc 1 -> 2: chi kiem tra DINH DANG token (khong goi
+        mang) — token sai that nhung dung dinh dang van qua, buoc
+        2/3 se bao loi that tu Telegram."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        token = wiz["entry_token"].get().strip()
+        ok, err = telegram_setup_mod.validate_token_format(token)
+        if not ok:
+            wiz["err1"].set(f"❌ {err}")
+            return
+        wiz["err1"].set("")
+        wiz["token"].set(token)
+        self._tgwiz_show_step(2)
+
+    def _tgwiz_poll(self):
+        """Doc ket qua tu thread chay nen (hang doi) o luong UI —
+        giong wizard hieu chinh camera: ket qua ve qua queue, luong
+        UI tu poll (win.after) thay vi thread chay nen goi win.after
+        (race khi main thread dang ngu / chua vao mainloop)."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            item = wiz["queue"].get_nowait()
+        except Exception:
+            try:
+                wiz["win"].after(50, self._tgwiz_poll)
+            except Exception:
+                pass
+            return
+        if not item:
+            return
+        if item[0] == "chats":
+            self._tgwiz_on_chats(item[1], item[2])
+        elif item[0] == "sent":
+            self._tgwiz_on_test_sent(item[1], item[2], item[3], item[4],
+                                     item[5])
+
+    def _tgwiz_fetch_chats(self):
+        """Buoc 2: goi getUpdates o thread rieng (khong dong UI).
+        Ket qua ve qua hang doi, luong UI doc o _tgwiz_poll."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            wiz["btn_fetch"].configure(state="disabled")
+        except Exception:
+            pass
+        wiz["status2"].set("Đang hỏi Telegram...")
+        token = wiz["token"].get()
+
+        def _work():
+            chats, err = telegram_setup_mod.fetch_updates(token)
+            try:
+                wiz["queue"].put_nowait(("chats", chats, err))
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+        try:
+            wiz["win"].after(50, self._tgwiz_poll)
+        except Exception:
+            pass
+
+    def _tgwiz_on_chats(self, chats, err):
+        """Nhan ket qua getUpdates (chay o main thread)."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            wiz["btn_fetch"].configure(state="normal")
+        except Exception:
+            pass
+        if err:
+            wiz["status2"].set(f"❌ {err}")
+            return
+        wiz["chats"] = list(chats or [])
+        try:
+            wiz["chat_list"].delete(0, "end")
+            for c in wiz["chats"]:
+                wiz["chat_list"].insert(
+                    "end", f"{c['display']}  (id: {c['chat_id']})")
+        except Exception:
+            pass
+        if not wiz["chats"]:
+            wiz["status2"].set(
+                "Không thấy chat nào — hãy mở Telegram, gửi /start cho "
+                "bot rồi bấm lại nút trên.")
+        else:
+            wiz["status2"].set(
+                f"Tìm thấy {len(wiz['chats'])} chat — chọn 1 dòng rồi "
+                "bấm Tiếp tục.")
+
+    def _tgwiz_on_chat_select(self, event=None):
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            sel = wiz["chat_list"].curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            if 0 <= idx < len(wiz["chats"]):
+                wiz["selected"] = wiz["chats"][idx]["chat_id"]
+                wiz["err2"].set("")
+        except Exception:
+            pass
+
+    def _tgwiz_next_from_step2(self):
+        """Buoc 2 -> 3: chot Chat ID (uu tien chat da chon, neu
+        khong thi so go tay)."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        chat_id, err = telegram_setup_mod.resolve_chat_id(
+            wiz.get("selected"), wiz["entry_chat"].get())
+        if err:
+            wiz["err2"].set(f"❌ {err}")
+            return
+        wiz["err2"].set("")
+        wiz["chat_id"] = chat_id
+        wiz["summary"].set(
+            f"Bot token: ••••••{wiz['token'].get()[-4:]}   •   "
+            f"Chat nhận cảnh báo: {chat_id}")
+        wiz["tested"] = False
+        wiz["result3"].set("")
+        try:
+            wiz["btn_save"].configure(state="disabled")
+        except Exception:
+            pass
+        self._tgwiz_show_step(3)
+
+    def _tgwiz_send_test(self):
+        """Buoc 3: gui tin thu (+ anh khung hinh neu co) o thread
+        rieng. Chi khi gui duoc moi mo nut Luu."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            wiz["btn_send"].configure(state="disabled")
+        except Exception:
+            pass
+        wiz["result3"].set("Đang gửi tin thử...")
+        token = wiz["token"].get()
+        chat_id = wiz["chat_id"]
+        # Anh thu: khung hinh hien tai (neu camera dang chay).
+        photo_path = None
+        try:
+            frame = getattr(self, "last_frame", None)
+            if frame is not None and cv2 is not None:
+                os.makedirs("alerts", exist_ok=True)
+                photo_path = os.path.join("alerts", "test_telegram.jpg")
+                if not cv2.imwrite(photo_path, frame):
+                    photo_path = None
+        except Exception:
+            photo_path = None
+
+        def _work():
+            ok_msg, err = telegram_setup_mod.send_test_message(
+                token, chat_id)
+            photo_sent = False
+            photo_err = None
+            if ok_msg and photo_path:
+                photo_sent, photo_err = (
+                    telegram_setup_mod.send_test_photo(
+                        token, chat_id, photo_path,
+                        caption="Ảnh thử từ Camera AI"))
+            try:
+                wiz["queue"].put_nowait(
+                    ("sent", ok_msg, err, photo_sent, photo_err,
+                     photo_path is not None))
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+        try:
+            wiz["win"].after(50, self._tgwiz_poll)
+        except Exception:
+            pass
+
+    def _tgwiz_on_test_sent(self, ok_msg, err, photo_sent, photo_err,
+                            had_photo):
+        """Nhan ket qua gui thu (chay o main thread)."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None:
+            return
+        try:
+            wiz["btn_send"].configure(state="normal")
+        except Exception:
+            pass
+        if not ok_msg:
+            wiz["result3"].set(f"❌ Không gửi được: {err}")
+            return
+        wiz["tested"] = True
+        if had_photo:
+            note = ("Ảnh gửi kèm: đã gửi." if photo_sent
+                    else f"Ảnh gửi kèm: chưa gửi được ({photo_err}).")
+        else:
+            note = "Chưa có ảnh kèm (camera chưa có khung hình)."
+        wiz["result3"].set(
+            f"✅ Đã gửi tin thử — kiểm tra điện thoại! {note}")
+        try:
+            wiz["btn_save"].configure(state="normal")
+        except Exception:
+            pass
+        self.log("Wizard Telegram: gui tin thu thanh cong")
+
+    def _tgwiz_save(self):
+        """Luu token + Chat ID vao config (chi tren may user) roi
+        dong wizard. Chi goi duoc sau khi gui thu thanh cong."""
+        wiz = getattr(self, "_tgwiz", None)
+        if wiz is None or not wiz.get("tested"):
+            return
+        self.config["telegram_token"] = wiz["token"].get().strip()
+        self.config["telegram_chat_id"] = wiz["chat_id"]
+        try:
+            save_config(self.config)
+        except Exception as e:
+            log.warning("Wizard Telegram: khong luu duoc config: %s", e)
+            messagebox.showerror("Lỗi", f"Không lưu được cài đặt: {e}")
+            return
+        self._refresh_settings_entries()
+        self._update_telegram_label()
+        self.log("Wizard Telegram: da luu token + Chat ID")
+        self._tgwiz_close()
+        messagebox.showinfo(
+            "Thành công",
+            "Đã kết nối Telegram! App sẽ gửi cảnh báo về chat đã chọn.")
 
     # ---------- v8: bao cao hanh vi hang ngay qua Telegram ----------
     # 1 tin tom tat / ngay (mac dinh 21h), khong dung co che 3 lan /
@@ -3932,9 +4433,19 @@ class CameraApp:
             messagebox.showinfo("Test canh bao", "Chua co khung hinh nao tu camera.")
             return
         # v16: bao test khong dem vao hoat dong ngay.
+        # v21: bao test van chay tren man hinh du chua cau hinh
+        # Telegram (bip + lich su + clip) — chi them dong huong dan
+        # mo wizard ket noi thay vi im lang khong gui duoc.
+        configured = self._telegram_configured()
         ok = self._trigger_alert("fall", "CANH BAO TEST: Phat hien te nga!",
                                  frame, count=False)
-        if ok:
+        if not configured:
+            self._set_status(
+                "Chưa cấu hình Telegram — mở Kết nối Telegram để cài đặt",
+                is_alert=True)
+            self.log("Test canh bao: chua cau hinh Telegram "
+                     "(chi bao tren man hinh, chua gui di)")
+        elif ok:
             self.log("Da gui canh bao test (te nga)")
         else:
             self.log("Canh bao test bi chan (dang trong 5 phut cooldown hoac da xac nhan)")
