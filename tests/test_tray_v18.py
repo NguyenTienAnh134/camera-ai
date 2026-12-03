@@ -397,7 +397,9 @@ class TestAppV18Markers(unittest.TestCase):
         self.assertIn("self._quit_app()", src)
 
     def test_version_18_everywhere(self):
-        self.assertEqual(version.VERSION, "18.0.0")
+        # So phien ban doi theo tung vong — chi kiem tra 3 cho
+        # khop nhau, khong cung so co dinh (xem v12/v15).
+        self.assertRegex(version.VERSION, r"^\d+\.\d+\.\d+$")
         with open(os.path.join(ROOT, "VERSION.txt"),
                   encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), version.VERSION)

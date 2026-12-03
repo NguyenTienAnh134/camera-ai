@@ -180,7 +180,7 @@ class TestAppIntegrationMarkers(unittest.TestCase):
         build = _read("BUILD_WINDOWS.md")
         for marker in ("pyinstaller CameraAI.spec",
                        "installer\\CameraAI.iss",
-                       "CameraAI-Setup-11.0.0.exe"):
+                       f"CameraAI-Setup-{version.VERSION}.exe"):
             self.assertIn(marker, build)
 
     def test_status_row_cannot_squeeze_right_column(self):
