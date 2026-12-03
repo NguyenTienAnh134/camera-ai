@@ -6,9 +6,13 @@
 #
 # Chay:  python bench.py [--frames 30] [--image anh.jpg] [--video clip.mp4]
 #        python bench.py --frames 10 --json bench_result.json
+#        python bench.py --backend onnx --frames 30   (v12: do ONNX)
+#        python bench.py --backend torch --frames 30  (v12: do Torch)
 # Khong co torch/ultralytics/cv2 thi KHONG crash: cac khau thieu se
 # bao "bo qua" va chi do nhung khau chay duoc (DetectorState luon do
 # duoc vi chi can hop gia). Ket qua chi co gia tri tren chinh may do.
+# v12: suggest_config() chon cau hinh tot nhat tu bang do (nut
+# "Do hieu nang" trong app.py dung ham nay roi ap dung vao config).
 #
 # Tieu chi dat (NEXT_LOOP.md §3.3): FPS hien thi >= 15, FPS detect
 # >= 5, % CPU trung binh < 70%. Neu khong dat o imgsz 640 thi mac
@@ -89,10 +93,114 @@ def load_source_frame(imports, image=None, video=None):
     return None
 
 
-def run_config(model, pose, frame, n_frames, imgsz, frame_skip, imports):
+def load_detector_for_bench(imports, backend="torch",
+                            model_path="yolov8n.pt",
+                            onnx_path="yolov8n.onnx"):
+    """Nap detector de do theo backend. Tra (detector, backend_thuc_te,
+    loi). Detector co .detect(frame, imgsz, conf) -> list hop
+    (x1, y1, x2, y2, conf). Backend onnx loi thi tu ve Torch (ghi chu
+    trong loi tra ve); ca 2 deu loi thi detector=None.
+    Khong raise — bench phai chay duoc ca khi thieu thu vien."""
+    try:
+        import onnx_detector as od
+    except Exception:
+        od = None
+    if od is None:
+        # Khong co module moi: chi do duoc Torch cu (giong v6).
+        model, err = load_yolo(imports, model_path)
+        if model is None:
+            return None, "none", err
+        return _TorchCompatDetector(model, model_path), "torch", None
+    det, actual, note = od.load_detector(backend, model_path, onnx_path)
+    if det is None:
+        return None, "none", note
+    return det, actual, note or None
+
+
+class _TorchCompatDetector:
+    """Boc YOLO ultralytics ve hop dong .detect() (dung khi module
+    onnx_detector chua duoc nap). Chi dung trong bench."""
+
+    backend = "torch"
+
+    def __init__(self, model, model_path="yolov8n.pt"):
+        self.model = model
+        self.model_path = model_path
+
+    def detect(self, frame, imgsz=640, conf=0.25):
+        try:
+            results = self.model(frame, imgsz=int(imgsz),
+                                 conf=float(conf), verbose=False)
+            boxes = []
+            for r in results:
+                for b in r.boxes:
+                    if int(b.cls[0]) != 0:
+                        continue
+                    x1, y1, x2, y2 = map(int, b.xyxy[0])
+                    boxes.append((x1, y1, x2, y2, float(b.conf[0])))
+            return boxes
+        except Exception:
+            return []
+
+
+def _largest_box(boxes):
+    """Hop lon nhat trong list (x1, y1, x2, y2, conf); None neu rong."""
+    best, best_area = None, 0
+    for b in boxes or []:
+        x1, y1, x2, y2 = b[0], b[1], b[2], b[3]
+        area = (x2 - x1) * (y2 - y1)
+        if area > best_area:
+            best_area, best = area, (x1, y1, x2, y2)
+    return best
+
+
+def suggest_config(rows, min_detect_fps=PASS_DETECT_FPS,
+                   min_display_fps=PASS_DISPLAY_FPS):
+    """Chon cau hinh tot nhat tu cac hang bench.
+    - Uu tien imgsz LON nhat trong so cac cau hinh DAT (detect_fps
+      >= 5; display_fps >= 15 neu do duoc) va frame_skip NHO nhat.
+    - Khong cau hinh nao DAT thi chon cau hinh nhanh nhat (imgsz nho
+      nhat, frame_skip lon nhat) de may yeu van chay duoc.
+    Tra dict {imgsz, frame_skip, passed, reason} (tieng Viet)."""
+    if not rows:
+        return {"imgsz": 320, "frame_skip": 5, "passed": False,
+                "reason": "khong co so do bench — giu cau hinh an toan "
+                          "nhat (imgsz 320, moi 5 frame)."}
+    def _det_ok(r):
+        return r.get("detect_fps") is None or r["detect_fps"] >= min_detect_fps
+    def _disp_ok(r):
+        return (r.get("display_fps") is None
+                or r["display_fps"] >= min_display_fps)
+    passing = [r for r in rows if _det_ok(r) and _disp_ok(r)]
+    if passing:
+        # imgsz lon nhat truoc, frame_skip nho nhat sau.
+        best = sorted(passing, key=lambda r: (-r["imgsz"], r["frame_skip"]))[0]
+        def _fps(v, unit=""):
+            return f"{v:.1f}{unit}" if v is not None else "chua do"
+        return {"imgsz": int(best["imgsz"]),
+                "frame_skip": int(best["frame_skip"]), "passed": True,
+                "reason": (f"imgsz {best['imgsz']} van DAT: FPS detect "
+                           f"{_fps(best.get('detect_fps'))} >= "
+                           f"{min_detect_fps}, FPS hien thi "
+                           f"{_fps(best.get('display_fps'))} >= "
+                           f"{min_display_fps}.")}
+    # Khong dat: chon nhanh nhat.
+    best = sorted(rows, key=lambda r: (r["imgsz"], -r["frame_skip"]))[0]
+    return {"imgsz": int(best["imgsz"]), "frame_skip": int(best["frame_skip"]),
+            "passed": False,
+            "reason": (f"khong cau hinh nao DAT tren may nay (tot nhat "
+                       f"imgsz {best['imgsz']} van cham) — chon nhanh nhat "
+                       f"de chay duoc, can giam them neu van giat.")}
+
+
+def run_config(model, pose, frame, n_frames, imgsz, frame_skip, imports,
+               conf=0.25):
     """Chay 1 cau hinh tren n_frames lan lap lai frame mau.
     Tra dict thoi gian trung vi moi khau (ms) + FPS.
-    Khau nao khong chay duoc (thieu thu vien/model) thi None."""
+    Khau nao khong chay duoc (thieu thu vien/model) thi None.
+    model co the la: None (bo qua YOLO), detector co .detect(frame,
+    imgsz, conf) (v12: Torch/ONNX), hoac model YOLO ultralytics cu
+    (goi truc tiep nhu v6) — ca 3 deu chay duoc de test cu khong vo."""
     from camera_ai_core import DetectorState, should_run_detection
     cv2 = imports.get("cv2")
     np_mod = imports.get("numpy")
@@ -122,13 +230,22 @@ def run_config(model, pose, frame, n_frames, imgsz, frame_skip, imports):
             if model is not None and work is not None:
                 t = time.perf_counter()
                 try:
-                    results = model(work, imgsz=int(imgsz), verbose=False)
-                    for r in results:
-                        for b in r.boxes:
-                            if int(b.cls[0]) == 0:
-                                x1, y1, x2, y2 = map(int, b.xyxy[0])
-                                box = (x1, y1, x2, y2)
-                                break
+                    if hasattr(model, "detect"):
+                        # v12: detector thong nhat (Torch/ONNX).
+                        boxes = model.detect(work, imgsz=int(imgsz),
+                                             conf=float(conf))
+                        found = _largest_box(boxes)
+                        if found is not None:
+                            box = found
+                    else:
+                        # v6: YOLO ultralytics truc tiep.
+                        results = model(work, imgsz=int(imgsz), verbose=False)
+                        for r in results:
+                            for b in r.boxes:
+                                if int(b.cls[0]) == 0:
+                                    x1, y1, x2, y2 = map(int, b.xyxy[0])
+                                    box = (x1, y1, x2, y2)
+                                    break
                 except Exception:
                     pass
                 timings["yolo"].append(time.perf_counter() - t)
@@ -228,6 +345,11 @@ def main(argv=None):
     ap.add_argument("--video", default=None,
                     help="clip mp4 co nguoi that (lay frame dau)")
     ap.add_argument("--model", default="yolov8n.pt")
+    # v12: do ca backend ONNX (so sanh truc tiep voi Torch).
+    ap.add_argument("--backend", default="torch", choices=["torch", "onnx"],
+                    help="backend detector de do (mac dinh torch)")
+    ap.add_argument("--onnx", default="yolov8n.onnx",
+                    help="file .onnx khi --backend onnx (mac dinh yolov8n.onnx)")
     ap.add_argument("--configs", default=None,
                     help='ma tran rieng, vi du "640:3,320:3" (imgsz:frame_skip)')
     ap.add_argument("--json", default=None, help="ghi ket qua ra file JSON")
@@ -240,11 +362,21 @@ def main(argv=None):
     missing = [k for k, v in imports.items() if v is None]
     print(f"Thu vien thieu (khau do se bo qua): "
           f"{', '.join(missing) if missing else 'khong co'}")
-    model, model_err = load_yolo(imports, args.model)
-    if model is None:
-        print(f"YOLO: BO QUA ({model_err}). "
-              "Chi do resize + DetectorState; muon do YOLO that thi "
+    # v12: nap detector theo backend (ONNX loi thi tu ve Torch, ghi ro).
+    detector, backend_actual, detector_err = load_detector_for_bench(
+        imports, args.backend, args.model, args.onnx)
+    if detector is None:
+        print(f"Detector ({args.backend}): BO QUA ({detector_err}). "
+              "Chi do resize + DetectorState; muon do detect that thi "
               "chay tren Windows da cai requirements.txt, kem --image co nguoi that.")
+        if args.backend == "onnx":
+            print("  (ONNX can onnxruntime + file yolov8n.onnx — chay "
+                  "python export_onnx.py truoc.)")
+    else:
+        print(f"Detector: {backend_actual} ({detector.model_path})"
+              + (f" — {detector_err}" if detector_err else ""))
+    model_err = detector_err
+    model = detector
     pose = load_pose(imports)
     print(f"MediaPipe Pose: {'co' if pose is not None else 'bo qua (thieu mediapipe)'}")
 
@@ -294,6 +426,11 @@ def main(argv=None):
     print("\nTieu chi dat: FPS hien thi >= 15, FPS detect >= 5, CPU < 70%.")
     print("Luu y: so do chi co gia tri tren chinh may do; YOLO tren anh gia "
           "khong phan anh toc do that (dung --image/--video).")
+    # v12: goi y cau hinh tot nhat (nut "Do hieu nang" trong app dung
+    # ham suggest_config nay de ap dung imgsz/frame_skip).
+    sugg = suggest_config(rows)
+    print(f"\nDe xuat: imgsz {sugg['imgsz']}, YOLO moi {sugg['frame_skip']} "
+          f"frame — {sugg['reason']}")
     if pose is not None:
         try:
             pose.close()
@@ -302,7 +439,10 @@ def main(argv=None):
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"configs": rows, "missing_libs": missing,
-                       "model_error": model_err}, f, indent=2,
+                       "model_error": model_err,
+                       "backend": args.backend,
+                       "backend_actual": backend_actual,
+                       "suggestion": sugg}, f, indent=2,
                       ensure_ascii=False)
         print(f"Da ghi {args.json}")
     return 0

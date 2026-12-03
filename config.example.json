@@ -37,6 +37,7 @@
     }
   ],
   "conf": 0.25,
+  "detector_backend": "torch",
   "digest_enabled": true,
   "digest_hour": 21,
   "escalation_minutes": 5.0,

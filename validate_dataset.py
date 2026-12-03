@@ -14,6 +14,13 @@
 #       (doc fall-*/ + adl-*/: thu muc anh RGB camera 0)
 #   python validate_dataset.py data/ --labels labels.csv
 #       (labels.csv: clip,label  — label fall hoac adl)
+#   python validate_dataset.py GMDCSA-24 --backend onnx --fps 30
+#       (v12: do backend ONNX roi so voi Torch; can onnxruntime +
+#       yolov8n.onnx — chay python export_onnx.py truoc. Ket qua
+#       in them ms/frame moi clip de so toc do 2 backend.)
+#   python validate_dataset.py GMDCSA-24 --backend torch --fps 30
+#       (v12: do backend Torch de so sanh — chay 2 lan, 1 lan moi
+#       backend, roi so sensitivity / bao nham / ms/frame.)
 #
 # Tai dataset (KHONG tu tai trong script nay):
 #   GMDCSA-24 v2.1 (~2 GB, 160 clip, CC BY 4.0):
@@ -194,24 +201,68 @@ def discover_clips(folder):
     return sorted(out)
 
 
-def _read_video_boxes(path, fps, model, pose_fn, frame_skip=3):
-    """Doc clip that, chay YOLO (+ Pose neu co) moi frame_skip frame,
-    tra (boxes, duration_s). Can cv2 + YOLO; thieu thi raise RuntimeError
-    voi huong dan ro rang (khong tu doan box)."""
+def _detect_boxes(detector_or_model, frame, imgsz=640, conf=0.25):
+    """Chay detector tren 1 frame, tra hop person lon nhat
+    (x1, y1, x2, y2) hoac None. Nhan ca detector v12 (co .detect)
+    va model YOLO ultralytics cu (goi truc tiep) de ham doc clip
+    cu van chay duoc."""
+    from camera_ai_core import is_valid_person_box
+    if detector_or_model is None:
+        return None
+    if hasattr(detector_or_model, "detect"):
+        boxes = detector_or_model.detect(frame, imgsz=int(imgsz),
+                                         conf=float(conf))
+        best, best_area = None, 0
+        for b in boxes or []:
+            x1, y1, x2, y2 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+            if not is_valid_person_box(x1, y1, x2, y2):
+                continue
+            area = (x2 - x1) * (y2 - y1)
+            if area > best_area:
+                best_area, best = area, (x1, y1, x2, y2)
+        return best
+    # Model YOLO ultralytics cu (khong co .detect).
+    results = detector_or_model(frame, imgsz=int(imgsz),
+                                conf=float(conf), verbose=False)
+    best, best_area = None, 0
+    for r in results:
+        for b in r.boxes:
+            if int(b.cls[0]) != 0:
+                continue
+            x1, y1, x2, y2 = map(int, b.xyxy[0])
+            if not is_valid_person_box(x1, y1, x2, y2):
+                continue
+            area = (x2 - x1) * (y2 - y1)
+            if area > best_area:
+                best_area, best = area, (x1, y1, x2, y2)
+    return best
+
+
+def _read_video_boxes(path, fps, model, pose_fn, frame_skip=3,
+                      detector=None, imgsz=640, conf=0.25):
+    """Doc clip that, chay detector moi frame_skip frame,
+    tra (boxes, duration_s, detect_ms_per_frame). Can cv2 + detector;
+    thieu thi raise RuntimeError voi huong dan ro rang (khong tu doan
+    box). detector (v12, co .detect) uu tien hon model YOLO cu.
+    detect_ms_per_frame = thoi gian detect trung binh moi frame detect
+    (de so toc do Torch vs ONNX); None neu khong detect frame nao."""
     try:
         import cv2
     except Exception:
         raise RuntimeError(
             "can OpenCV de doc video that (pip install opencv-python)")
-    if model is None:
+    src = detector if detector is not None else model
+    if src is None:
         raise RuntimeError(
-            "can YOLO de detect video that (pip install ultralytics; "
-            "chay tren Windows da cai requirements.txt)")
+            "can detector de detect video that (backend torch: "
+            "pip install ultralytics; backend onnx: pip install "
+            "onnxruntime + chay python export_onnx.py)")
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise RuntimeError(f"khong mo duoc clip: {path}")
-    from camera_ai_core import is_valid_person_box, should_run_detection
+    from camera_ai_core import should_run_detection
     boxes, last_box, idx = [], None, 0
+    detect_s, detect_n = 0.0, 0
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -219,42 +270,41 @@ def _read_video_boxes(path, fps, model, pose_fn, frame_skip=3):
         frame = cv2.resize(frame, (640, 480))
         if should_run_detection(idx, frame_skip):
             try:
-                results = model(frame, verbose=False)
-                best, best_area = None, 0
-                for r in results:
-                    for b in r.boxes:
-                        if int(b.cls[0]) != 0:
-                            continue
-                        x1, y1, x2, y2 = map(int, b.xyxy[0])
-                        if not is_valid_person_box(x1, y1, x2, y2):
-                            continue
-                        area = (x2 - x1) * (y2 - y1)
-                        if area > best_area:
-                            best_area, best = area, (x1, y1, x2, y2)
-                last_box = best
+                t = time.perf_counter()
+                found = _detect_boxes(src, frame, imgsz, conf)
+                detect_s += time.perf_counter() - t
+                detect_n += 1
+                if found is not None:
+                    last_box = found
             except Exception:
                 pass
         boxes.append(last_box)
         idx += 1
     cap.release()
-    return boxes, idx / fps if fps else 0.0
+    ms = (detect_s / detect_n * 1000.0) if detect_n else None
+    return boxes, idx / fps if fps else 0.0, ms
 
 
-def _read_image_dir_boxes(path, fps, model, frame_skip=3):
-    """Doc thu muc anh URFD (sap xep theo ten file), nhu _read_video_boxes."""
+def _read_image_dir_boxes(path, fps, model, frame_skip=3,
+                          detector=None, imgsz=640, conf=0.25):
+    """Doc thu muc anh URFD (sap xep theo ten file), nhu _read_video_boxes.
+    Tra (boxes, duration_s, detect_ms_per_frame)."""
     try:
         import cv2
     except Exception:
         raise RuntimeError(
             "can OpenCV de doc anh URFD (pip install opencv-python)")
-    if model is None:
-        raise RuntimeError("can YOLO de detect anh URFD (pip install ultralytics)")
+    src = detector if detector is not None else model
+    if src is None:
+        raise RuntimeError("can detector de detect anh URFD "
+                           "(xem _read_video_boxes)")
     names = sorted(f for f in os.listdir(path)
                    if f.lower().endswith((".jpg", ".png")))
     if not names:
-        return [], 0.0
-    from camera_ai_core import is_valid_person_box, should_run_detection
+        return [], 0.0, None
+    from camera_ai_core import should_run_detection
     boxes, last_box = [], None
+    detect_s, detect_n = 0.0, 0
     for idx, name in enumerate(names):
         frame = cv2.imread(os.path.join(path, name))
         if frame is None:
@@ -263,23 +313,17 @@ def _read_image_dir_boxes(path, fps, model, frame_skip=3):
         frame = cv2.resize(frame, (640, 480))
         if should_run_detection(idx, frame_skip):
             try:
-                results = model(frame, verbose=False)
-                best, best_area = None, 0
-                for r in results:
-                    for b in r.boxes:
-                        if int(b.cls[0]) != 0:
-                            continue
-                        x1, y1, x2, y2 = map(int, b.xyxy[0])
-                        if not is_valid_person_box(x1, y1, x2, y2):
-                            continue
-                        area = (x2 - x1) * (y2 - y1)
-                        if area > best_area:
-                            best_area, best = area, (x1, y1, x2, y2)
-                last_box = best
+                t = time.perf_counter()
+                found = _detect_boxes(src, frame, imgsz, conf)
+                detect_s += time.perf_counter() - t
+                detect_n += 1
+                if found is not None:
+                    last_box = found
             except Exception:
                 pass
         boxes.append(last_box)
-    return boxes, len(names) / fps if fps else 0.0
+    ms = (detect_s / detect_n * 1000.0) if detect_n else None
+    return boxes, len(names) / fps if fps else 0.0, ms
 
 
 def main(argv=None):
@@ -294,6 +338,17 @@ def main(argv=None):
                     help="file labels.csv (cot clip,label)")
     ap.add_argument("--frame-skip", type=int, default=3)
     ap.add_argument("--model", default="yolov8n.pt")
+    # v12: chon backend de do + so sanh (khong tu ve backend khi do —
+    # do sai backend thi so sanh vo nghia, nen ONNX loi la dung lai
+    # bao loi chu khong lang lang ve Torch).
+    ap.add_argument("--backend", default="torch", choices=["torch", "onnx"],
+                    help="backend detector de do (mac dinh torch)")
+    ap.add_argument("--onnx", default="yolov8n.onnx",
+                    help="file .onnx khi --backend onnx")
+    ap.add_argument("--imgsz", type=int, default=640,
+                    help="kich thuoc anh dua vao detector (320/416/640)")
+    ap.add_argument("--conf", type=float, default=0.25,
+                    help="nguong tin cay detector (mac dinh 0.25)")
     ap.add_argument("--fall-time", type=float, default=3.0,
                     help="khoa truoc khi do; doi la phai ghi ro trong bao cao")
     ap.add_argument("--json", default=None, help="ghi ket qua ra file JSON")
@@ -335,22 +390,50 @@ def main(argv=None):
             return 2
         print(f"Tim thay {len(clips)} clip trong {args.folder}. "
               "Can YOLO + OpenCV — chay tren Windows da cai requirements.txt.")
-        try:
-            from ultralytics import YOLO
-            model = YOLO(args.model)
-        except Exception as e:
-            print(f"Khong nap duoc YOLO ({e}). Dung --synthetic de test "
-                  "harness khong can YOLO, hoac cai ultralytics truoc.")
-            return 2
+        # v12: nap detector theo --backend (ONNX loi thi dung lai bao
+        # loi, KHONG tu ve Torch — so sanh phai ro backend nao).
+        detector = None
+        if args.backend == "onnx":
+            try:
+                import onnx_detector as od
+            except Exception as e:
+                print(f"Khong nap duoc onnx_detector ({e}).")
+                return 2
+            detector, err = od.load_onnx_detector(args.onnx)
+            if detector is None:
+                print(f"Khong nap duoc ONNX ({err}). Chay "
+                      "python export_onnx.py de xuat yolov8n.onnx, hoac "
+                      "cai onnxruntime (pip install onnxruntime).")
+                return 2
+            print(f"Backend: ONNX ({args.onnx}, imgsz={args.imgsz}, "
+                  f"conf={args.conf})")
+        else:
+            try:
+                from ultralytics import YOLO
+                import onnx_detector as od
+                detector, _err = od.load_torch_detector(args.model)
+                if detector is None:
+                    raise RuntimeError("khong nap duoc YOLO")
+            except Exception as e:
+                print(f"Khong nap duoc YOLO ({e}). Dung --synthetic de test "
+                      "harness khong can YOLO, hoac cai ultralytics truoc.")
+                return 2
+            print(f"Backend: Torch ({args.model}, imgsz={args.imgsz}, "
+                  f"conf={args.conf})")
+        model = None  # doc clip chi dung detector thong nhat (v12).
         for path, label in clips:
             name = os.path.relpath(path, args.folder)
             try:
                 if os.path.isdir(path):
-                    boxes, dur = _read_image_dir_boxes(
-                        path, args.fps, model, args.frame_skip)
+                    boxes, dur, ms = _read_image_dir_boxes(
+                        path, args.fps, model, args.frame_skip,
+                        detector=detector, imgsz=args.imgsz,
+                        conf=args.conf)
                 else:
-                    boxes, dur = _read_video_boxes(
-                        path, args.fps, model, None, args.frame_skip)
+                    boxes, dur, ms = _read_video_boxes(
+                        path, args.fps, model, None, args.frame_skip,
+                        detector=detector, imgsz=args.imgsz,
+                        conf=args.conf)
             except RuntimeError as e:
                 print(f"Bo qua {name}: {e}")
                 continue
@@ -358,17 +441,29 @@ def main(argv=None):
             pred, delay = score_clip(det, boxes, fps=args.fps)
             results.append({"clip": name, "label": label,
                             "predicted": pred, "delay": delay,
-                            "duration_s": dur})
+                            "duration_s": dur,
+                            "detect_ms_per_frame": ms})
             print(f"  {name}: {'BAO TE' if pred else 'khong bao'}"
-                  f"{f' sau {delay:.1f}s' if delay is not None else ''}")
+                  f"{f' sau {delay:.1f}s' if delay is not None else ''}"
+                  f"{f' (detect {ms:.1f} ms/frame)' if ms is not None else ''}")
 
     if not results:
         print("Khong co ket qua nao de tinh.")
         return 2
     m = compute_metrics(results)
-    print(f"\nKET QUA ({len(results)} clip, fall_time={args.fall_time}s, "
-          f"frame_skip={args.frame_skip}):")
+    ms_vals = [r["detect_ms_per_frame"] for r in results
+               if r.get("detect_ms_per_frame") is not None]
+    m["detect_ms_per_frame_avg"] = (
+        sum(ms_vals) / len(ms_vals) if ms_vals else None)
+    m["backend"] = args.backend
+    print(f"\nKET QUA ({len(results)} clip, backend={args.backend}, "
+          f"fall_time={args.fall_time}s, frame_skip={args.frame_skip}, "
+          f"imgsz={args.imgsz}):")
     print_metrics(m)
+    if m["detect_ms_per_frame_avg"] is not None:
+        print(f"Toc do detect trung binh: "
+              f"{m['detect_ms_per_frame_avg']:.1f} ms/frame "
+              f"(backend {args.backend})")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"metrics": m, "results": results}, f, indent=2,

@@ -22,7 +22,12 @@ customtkinter==5.2.2  # giao dien v5; thieu thi app van chay bang ttk (fallback)
 # PyInstaller chi can khi dong goi .exe (xem BUILD_WINDOWS.md), khong can
 # de chay app.py / main.py.
 # pyinstaller>=6.0
-# --- v6, tuy chon: ONNX Runtime (chi de do + chay file .onnx sau khi
-# export_onnx.py xuat xong; app mac dinh VAN dung PyTorch, xem
-# NEXT_LOOP.md §2.5 — ONNX la GO nhung phai do tren may that truoc) ---
+# --- v12, tuy chon: ONNX Runtime (de chay detector_backend="onnx") ---
+# Muon dung ONNX: bo dau # o dong onnxruntime ben duoi, chay
+#   pip install -r requirements.txt
+# roi xuat file bang:  python export_onnx.py
+# App mac dinh VAN dung Torch; doi detector_backend sang "onnx" trong
+# Cai dat (hoac config.json) roi bam Bat dau lai. ONNX loi thi app tu
+# ve Torch + ghi log, khong crash. Chi do tren may that moi biet
+# ONNX co nhanh hon Torch khong (xem TEST_REPORT_v12.md).
 # onnxruntime>=1.17

@@ -87,6 +87,13 @@ try:
 except Exception:
     cameras_mod = None
 
+# v12: detector ONNX Runtime + Torch chung hop dong .detect()
+# (thuan tuy, khong can Tkinter).
+try:
+    import onnx_detector as onnx_detector_mod
+except Exception:
+    onnx_detector_mod = None
+
 # v11: phien ban + kiem tra ban moi (thuan tuy, khong can Tkinter).
 try:
     import version as version_mod
@@ -278,6 +285,13 @@ def load_config():
         cfg["conf"] = max(0.05, min(0.9, conf))
     except Exception:
         cfg["conf"] = 0.25
+    # v12: backend detector — chi giu 'torch'/'onnx' (mac dinh torch).
+    if onnx_detector_mod is not None:
+        cfg["detector_backend"] = onnx_detector_mod.normalize_backend(
+            cfg.get("detector_backend", "torch"))
+    else:
+        _be = str(cfg.get("detector_backend", "torch") or "torch").strip().lower()
+        cfg["detector_backend"] = _be if _be in ("torch", "onnx") else "torch"
     if not isinstance(cfg.get("calibration"), dict):
         cfg["calibration"] = {}
     cfg["calibration_done"] = bool(cfg.get("calibration_done", False))
@@ -339,6 +353,14 @@ class CameraApp:
         self.root.geometry(f"{_w}x{_h}")
         self.root.minsize(min(1100, _w), min(700, _h))
         self.config = load_config()
+        # v12: ghi ro backend + kich thuoc detect ngay khi mo app de
+        # bao cao test tren Windows khong nham lan (Torch hay ONNX,
+        # imgsz bao nhieu). Ghi vao app.log lan nao mo app cung co.
+        log.info("Khoi dong Camera AI — detector_backend=%s imgsz=%s "
+                 "conf=%s frame_skip=%s",
+                 self.config.get("detector_backend"),
+                 self.config.get("imgsz"), self.config.get("conf"),
+                 self.config.get("frame_skip"))
         try:
             save_config(self.config)  # luu first_run_date lan dau chay
         except Exception:
@@ -436,6 +458,12 @@ class CameraApp:
         # v7: watchdog suc khoe he thong (None neu thieu module).
         self.health = None
         self.health_text = tk.StringVar(value="Sức khỏe hệ thống: ○ Chưa kiểm tra")
+        # v12: detector dang chay (Torch/ONNX) + backend thuc te.
+        self.person_detector = None
+        self._detector_backend_actual = "—"
+        self.detector_text = tk.StringVar(value="Detector: ○ Chưa chạy")
+        self._bench_running = False
+        self.btn_bench = None
         self._last_health_check = 0.0
         self._health_banner_visible = False
         self._make_health_monitor()
@@ -749,6 +777,12 @@ class CameraApp:
         # v7: kiem tra he thong ngay (camera / Telegram / mic).
         ui_kit.make_button(ctrl, text="🩺  Kiểm tra hệ thống", kind="secondary",
                            command=self.test_system_health).pack(fill="x", padx=12, pady=2)
+        # v12: do hieu nang tren chinh may nay (30 frame) roi goi y
+        # imgsz/frame_skip tot nhat — phai bam Dung truoc khi do.
+        self.btn_bench = ui_kit.make_button(
+            ctrl, text="📈  Đo hiệu năng", kind="secondary",
+            command=self._run_bench)
+        self.btn_bench.pack(fill="x", padx=12, pady=2)
         # v6: mo lai wizard hieu chinh camera bat ky luc nao (khi dang dung).
         ui_kit.make_button(ctrl, text="🎯  Hiệu chỉnh camera", kind="secondary",
                            command=self.open_calibration_wizard).pack(
@@ -779,6 +813,9 @@ class CameraApp:
         ui_kit.make_label(status_card, textvariable=self.audio_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
         ui_kit.make_label(status_card, textvariable=self.health_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        # v12: backend detector dang chay (Torch/ONNX) + imgsz.
+        ui_kit.make_label(status_card, textvariable=self.detector_text,
                           kind="body").pack(anchor="w", padx=12, pady=2)
         ui_kit.make_label(status_card, textvariable=self.night_text,
                           kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
@@ -826,6 +863,11 @@ class CameraApp:
         self.entry_skip = self._entry_row(settings_body, "YOLO mỗi N frame:", str(self.config["frame_skip"]))
         self.entry_imgsz = self._entry_row(settings_body, "YOLO imgsz (320/416/640):", str(self.config["imgsz"]))
         self.entry_conf = self._entry_row(settings_body, "Ngưỡng tin cậy YOLO:", str(self.config["conf"]))
+        # v12: chon backend detector (torch mac dinh; onnx can
+        # onnxruntime + file yolov8n.onnx — xem TEST_REPORT_v12.md).
+        self.entry_backend = self._entry_row(
+            settings_body, "Detector (torch/onnx):",
+            str(self.config.get("detector_backend", "torch")))
         self.test_var = tk.BooleanVar(value=bool(self.config.get("test_mode", False)))
         ui_kit.make_switch(
             settings_body, "Chế độ test (không cử động 30s, ra khỏi vùng 5s)",
@@ -1343,6 +1385,11 @@ class CameraApp:
             self.config["imgsz"] = imgsz if imgsz in (320, 416, 640) else 640
             conf = float(self.entry_conf.get())
             self.config["conf"] = max(0.05, min(0.9, conf))
+            # v12: backend detector — chi nhan torch/onnx, sai thi
+            # ve torch. Co hieu luc tu lan Bam "Bat dau" ke tiep.
+            _be = self.entry_backend.get().strip().lower()
+            self.config["detector_backend"] = (
+                _be if _be in ("torch", "onnx") else "torch")
             self.config["alarm_sound"] = bool(self.alarm_var.get())
             self.config["record_video"] = bool(self.record_var.get())
             self.config["telegram_token"] = self.entry_token.get().strip()
@@ -2299,9 +2346,16 @@ class CameraApp:
     def start(self):
         if self.running:
             return
-        if cv2 is None or YOLO is None or Image is None:
+        # v12: chi can cv2 + Pillow; detector Torch hay ONNX deu duoc
+        # (neu ca 2 deu thieu thi worker se bao loi nhe roi dung).
+        if cv2 is None or Image is None:
             messagebox.showerror(
-                "Loi", "Thieu thu vien (opencv / ultralytics / Pillow).\n"
+                "Loi", "Thieu thu vien (opencv / Pillow).\n"
+                "Chay: pip install -r requirements.txt")
+            return
+        if YOLO is None and onnx_detector_mod is None:
+            messagebox.showerror(
+                "Loi", "Thieu ca ultralytics (Torch) lan onnx_detector.\n"
                 "Chay: pip install -r requirements.txt")
             return
         if license_mod is not None:
@@ -2341,6 +2395,17 @@ class CameraApp:
                 log.warning("Khong khoi dong duoc ack listener: %s", e)
         # v4: am thanh - tuy chon, tat mac dinh, thieu model/mic thi van chay.
         self._start_audio()
+        # v12: xoa detector + hop cu truoc khi mo lai (doi backend giua
+        # 2 lan chay khong duoc dung hop cu cua backend truoc).
+        self.person_detector = None
+        self.model = None
+        self._detector_backend_actual = "—"
+        self._update_detector_label()
+        log.info("Bat dau giam sat — detector_backend=%s imgsz=%s "
+                 "conf=%s frame_skip=%s",
+                 self.config.get("detector_backend"),
+                 self.config.get("imgsz"), self.config.get("conf"),
+                 self.config.get("frame_skip"))
         # v7: reset watchdog moi lan bat dau giam sat.
         self._make_health_monitor()
         self._last_health_check = 0.0
@@ -2358,6 +2423,11 @@ class CameraApp:
         self.running = False
         self._hide_health_banner()
         self.health_text.set("Sức khỏe hệ thống: ○ Đã dừng")
+        # v12: xoa detector (hop cu khong duoc dung lai lan sau).
+        self.person_detector = None
+        self.model = None
+        self._detector_backend_actual = "—"
+        self._update_detector_label()
         # v10: cat trang thai cua camera dang giam sat (dong ho dem
         # nguoc) de chuyen camera khac roi quay lai van tiep tuc.
         runtime = self._cam_states.get(self._cam_index)
@@ -2740,14 +2810,36 @@ class CameraApp:
 
     # ---------- Vong lap camera (thread rieng, khong cham Tkinter) ----------
     def _worker_loop(self):
-        try:
-            self.model = YOLO("yolov8n.pt")  # lan dau chay tu tai ve (~6 MB)
-        except Exception as e:
-            log.warning("Khong load duoc YOLO: %s", e)
-            self._put_queue(("error", f"Khong load duoc YOLO: {e}\n"
+        # v12: detector thong nhat (Torch/ONNX) — cung hop dong
+        # .detect(frame, imgsz, conf) -> list hop. ONNX loi thi tu
+        # ve Torch (ghi chu trong log); ca 2 deu loi thi bao loi
+        # nhe roi dung nhu cu (v11: chi banner + log, khong modal).
+        detector = None
+        if onnx_detector_mod is not None:
+            detector, actual, note = onnx_detector_mod.load_detector(
+                self.config.get("detector_backend", "torch"))
+            self._detector_backend_actual = actual
+            if note:
+                log.warning("Detector: %s", note)
+            if detector is not None:
+                log.info("Detector dang chay: %s (%s)",
+                         actual, detector.model_path)
+        if detector is None:
+            err = ("Khong nap duoc detector. "
+                   "Torch: pip install ultralytics; ONNX: pip install "
+                   "onnxruntime + chay python export_onnx.py.")
+            log.warning("Khong load duoc detector: %s", err)
+            self._put_queue(("error", err + "\n"
                                       "Kiem tra mang (lan dau tai model) hoac cai lai ultralytics."))
             self.root.after(0, self.stop)
             return
+        self.person_detector = detector
+        # Torch: giu self.model tro toi model YOLO that (code cu dung
+        # self.model o vai cho; ONNX thi None). Worker dung bien
+        # cuc bo `detector` de stop() xoa self.person_detector giua
+        # chung khong lam loi vong lap.
+        self.model = getattr(detector, "model", None)
+        self.root.after(0, self._update_detector_label)
 
         # MediaPipe Pose: tin hieu thu 2 cho te nga. Loi/thieu thi ve box-only.
         self.pose = None
@@ -2840,18 +2932,19 @@ class CameraApp:
             box = last_box
             if should_run_detection(frame_index, frame_skip):
                 try:
-                    results = self.model(
+                    # v12: detector thong nhat tra list hop (x1, y1,
+                    # x2, y2, conf) — Torch hay ONNX deu giong nhau.
+                    boxes = detector.detect(
                         frame,
                         imgsz=int(self.config.get("imgsz", 640)),
-                        conf=float(self.config.get("conf", 0.25)),
-                        verbose=False)
-                    box = self._largest_person_box(results)
+                        conf=float(self.config.get("conf", 0.25)))
+                    box = self._largest_box_from_list(boxes)
                     last_box = box
                     last_detect_frame = frame_index
                     if box is not None and self.pose is not None:
                         pose_lying = self._pose_lying(frame)
                 except Exception as e:
-                    log.warning("Loi YOLO frame %s: %s", frame_index, e)
+                    log.warning("Loi detector frame %s: %s", frame_index, e)
                     box = last_box
             frame_index += 1
             # Hop cu qua 10 frame thi bo (nguoi da di khoi tu lau).
@@ -2988,6 +3081,129 @@ class CameraApp:
                     best_area = area
                     best = (x1, y1, x2, y2)
         return best
+
+    def _largest_box_from_list(self, boxes):
+        """v12: hop lon nhat trong list (x1, y1, x2, y2, conf) ma
+        detector thong nhat tra ve (Torch hay ONNX deu giong nhau).
+        Bo hop khong hop le (is_valid_person_box) nhu ban cu."""
+        best = None
+        best_area = 0
+        for b in boxes or []:
+            try:
+                x1, y1, x2, y2 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+            except Exception:
+                continue
+            if not is_valid_person_box(x1, y1, x2, y2):
+                continue
+            area = (x2 - x1) * (y2 - y1)
+            if area > best_area:
+                best_area = area
+                best = (x1, y1, x2, y2)
+        return best
+
+    def _update_detector_label(self):
+        """v12: hien backend detector dang chay o the Trang thai."""
+        try:
+            if self.person_detector is None:
+                self.detector_text.set("Detector: ○ Chưa chạy")
+            else:
+                name = {"torch": "Torch", "onnx": "ONNX"}.get(
+                    self._detector_backend_actual, "?")
+                self.detector_text.set(
+                    f"Detector: {name} • {self.person_detector.model_path} "
+                    f"• imgsz {self.config.get('imgsz', 640)}")
+        except Exception:
+            pass
+
+    # ---------- v12: do hieu nang tren chinh may nay ----------
+    def _run_bench(self):
+        """Nut 'Do hieu nang': do 30 frame x 4 cau hinh bang bench.py
+        roi goi y imgsz/frame_skip tot nhat, ap dung vao config.
+        Chi do khi dang DUNG (tranh nap 2 model cung luc lam may
+        yeu qua tai) — chay luong rieng, khong dong UI."""
+        if self._bench_running:
+            return
+        if self.running:
+            messagebox.showinfo(
+                "Đo hiệu năng",
+                "Hãy bấm Dừng trước, rồi mới đo hiệu năng\n"
+                "(đo lúc đang giám sát sẽ làm máy chậm đi).")
+            return
+        self._bench_running = True
+        if self.btn_bench is not None:
+            try:
+                self.btn_bench.configure(state="disabled")
+            except Exception:
+                pass
+        self.log("Đang đo hiệu năng (30 frame x 4 cấu hình)...")
+        threading.Thread(target=self._bench_thread, daemon=True).start()
+
+    def _bench_thread(self):
+        """Luong do: dung bench.py + detector hien tai (Torch/ONNX)."""
+        result = {"ok": False, "error": None, "suggestion": None,
+                  "rows": [], "backend": None}
+        try:
+            import bench as bench_mod
+            imports = bench_mod._try_imports()
+            backend = self.config.get("detector_backend", "torch")
+            detector, actual, err = bench_mod.load_detector_for_bench(
+                imports, backend, "yolov8n.pt", "yolov8n.onnx")
+            result["backend"] = actual
+            if detector is None:
+                result["error"] = err or "khong nap duoc detector"
+            else:
+                frame = self.last_frame
+                if frame is None:
+                    frame = bench_mod.make_synthetic_frame(
+                        imports.get("numpy"))
+                rows = []
+                for cfg in ({"imgsz": 640, "frame_skip": 3},
+                            {"imgsz": 416, "frame_skip": 3},
+                            {"imgsz": 320, "frame_skip": 3},
+                            {"imgsz": 320, "frame_skip": 5}):
+                    rows.append(bench_mod.run_config(
+                        detector, None, frame, 15,
+                        cfg["imgsz"], cfg["frame_skip"], imports))
+                result["rows"] = rows
+                result["suggestion"] = bench_mod.suggest_config(rows)
+                result["ok"] = True
+        except Exception as e:
+            result["error"] = str(e)
+        self.root.after(0, lambda: self._bench_done(result))
+
+    def _bench_done(self, result):
+        """Ap dung ket qua do (chay tren luong UI chinh)."""
+        self._bench_running = False
+        if self.btn_bench is not None:
+            try:
+                self.btn_bench.configure(state="normal")
+            except Exception:
+                pass
+        if not result.get("ok") or result.get("suggestion") is None:
+            msg = result.get("error") or "khong do duoc"
+            self.log(f"Đo hiệu năng thất bại: {msg}")
+            messagebox.showwarning("Đo hiệu năng",
+                                   f"Không đo được hiệu năng.\n{msg}")
+            return
+        sugg = result["suggestion"]
+        self.config["imgsz"] = int(sugg["imgsz"])
+        self.config["frame_skip"] = int(sugg["frame_skip"])
+        try:
+            save_config(self.config)
+            self.entry_imgsz.delete(0, "end")
+            self.entry_imgsz.insert(0, str(sugg["imgsz"]))
+            self.entry_skip.delete(0, "end")
+            self.entry_skip.insert(0, str(sugg["frame_skip"]))
+        except Exception as e:
+            log.warning("Luu cau hinh sau khi do hieu nang loi: %s", e)
+        text = (f"Đã đo xong (backend {result.get('backend') or '?'}):\n"
+                f"Đề xuất: imgsz {sugg['imgsz']}, YOLO mỗi "
+                f"{sugg['frame_skip']} frame.\n{sugg['reason']}\n"
+                "Đã lưu vào cài đặt — bấm MỞ CAMERA để chạy với "
+                "cấu hình mới.")
+        self.log(f"Đo hiệu năng xong: imgsz {sugg['imgsz']}, "
+                 f"frame_skip {sugg['frame_skip']}")
+        messagebox.showinfo("Đo hiệu năng", text)
 
     def _pose_lying(self, frame):
         """Chay MediaPipe Pose tren frame, tra True/False/None.
