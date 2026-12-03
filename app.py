@@ -374,6 +374,12 @@ class CameraApp:
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
+        # v9: video cao vua cua so (xem _fit_video_height). Resize cua
+        # so chi goi after_idle (gom nhieu su kien keo cua so thanh
+        # 1 lan tinh) de tranh tinh lai lien tuc khi keo.
+        self.root.bind("<Configure>",
+                       lambda e: self.root.after_idle(self._fit_video_height))
+        self.root.after_idle(self._fit_video_height)
         self._apply_theme()
         self._update_license_label()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -494,6 +500,7 @@ class CameraApp:
         # ----- Cot trai: video + pill trang thai + 3 chip dem nguoc + lich su -----
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        self._left_frame = left
 
         # v7: banner do loi he thong (an mac dinh, chi hien khi watchdog
         # da bao loi - de loi khong bi giau trong log).
@@ -508,7 +515,10 @@ class CameraApp:
         # Canvas lam con cua the CTk duoc, vi CTkFrame la Frame Tk.
         self.canvas = tk.Canvas(video_card, width=640, height=480, bg="black",
                                 highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True, padx=12, pady=12)
+        # v9: canvas chieu cao mac dinh 480, _fit_video_height se ha
+        # xuong khi cua so thap (xem ben duoi) - pady 10 thay cho 12
+        # de tiet kiem 4 px chieu doc cho the Lich su.
+        self.canvas.pack(fill="both", expand=True, padx=12, pady=10)
         self.canvas.create_text(320, 240,
                                 text="Camera chưa chạy\nBấm Bắt đầu giám sát để mở camera",
                                 fill="white", font=("Segoe UI", 13), justify="center")
@@ -523,10 +533,11 @@ class CameraApp:
         self.btn_start_big = ui_kit.make_button(
             left, text="▶  MỞ CAMERA — Bắt đầu giám sát",
             kind="primary", command=self.start)
-        self.btn_start_big.pack(fill="x", pady=(10, 0))
+        self.btn_start_big.pack(fill="x", pady=(8, 0))
 
         status_row = ttk.Frame(left)
-        status_row.pack(fill="x", pady=10)
+        self._status_row = status_row
+        status_row.pack(fill="x", pady=8)
         self.status_pill = tk.Label(status_row,
                                     textvariable=self.status_text,
                                     font=("Segoe UI", 14, "bold"), padx=14, pady=10)
@@ -544,6 +555,7 @@ class CameraApp:
         # v5: 3 chip dem nguoc LUON hien duoi video (fall / ra khoi vung /
         # khong cu dong), moi chip co thanh tien do mong 4 px.
         chips_row = ttk.Frame(left)
+        self._chips_row = chips_row
         chips_row.pack(fill="x", pady=(0, 4))
         self._chips = {}
         for key, label in (("fall", "Té ngã"),
@@ -561,7 +573,8 @@ class CameraApp:
         # Lich su canh bao: bang 3 cot (Gio - Loai - Ket qua) duoi video.
         # Bam doi vao 1 dong de mo anh/clip cua canh bao do.
         hist = self._card(left)
-        hist.pack(fill="x", pady=(8, 0))
+        self._hist_card = hist
+        hist.pack(fill="x", pady=(6, 0))
         ui_kit.make_label(hist, text="Lịch sử cảnh báo", kind="section").pack(
             anchor="w", padx=12, pady=(10, 2))
         self.history_list = tk.Listbox(hist, height=6, font=("Segoe UI", 11),
@@ -586,9 +599,10 @@ class CameraApp:
 
         # Nhat ky nam o cua so rieng (mo bang nut nay), khong chiem cho
         # duoi video nhu v4.
-        ui_kit.make_button(left, text="📋  Xem nhật ký", kind="secondary",
-                           command=self._open_log_window).pack(
-            fill="x", pady=(8, 0))
+        self._btn_log = ui_kit.make_button(
+            left, text="📋  Xem nhật ký", kind="secondary",
+            command=self._open_log_window)
+        self._btn_log.pack(fill="x", pady=(6, 0))
 
         # ----- Cot phai 360 px, cuon doc -----
         # v7.1: KHONG goi pack_propagate(False) o day. CTkScrollableFrame
@@ -756,6 +770,67 @@ class CameraApp:
 
         self.refresh_history()
         self._update_telegram_label()
+
+    # ---------- Video cao vua cua so — v9 ----------
+    def _fit_video_height(self):
+        """Chinh chieu cao video theo chieu cao cua so that (v9).
+
+        Loi goc: cot trai xin 993 px (video 480 + nut MO CAMERA +
+        trang thai + 3 chip + Lich su 248 + nut Nhat ky) trong khi
+        cua so 1280x688 chi co ~610 px cho cot trai. Tk packer cat
+        bot cac widget pack sau cung: the Lich su co ve 1x1 px,
+        nut "Lam moi" / "Mo thu muc alerts" khong bam duoc (tai
+        hien o /tmp/repro_v9.py truoc khi sua).
+
+        Cach sua: video la phan duy nhat co the co gian, nen ha
+        chieu cao yeu cau cua Canvas xuong vua du cho cac the con
+        lai. Neu van chat, giam so dong Lich su tu 6 xuong toi thieu
+        2 dong (the Lich su van >= ~120 px, nut van bam duoc).
+        Goi khi cua so resize (after_idle, da gom nhieu su kien),
+        khi mo/an banner suc khoe va khi an/hien cau huong dan.
+        Toa do vung an toan la toa do chuan hoa (event.x / canvas_w)
+        nen doi chieu cao canvas khong lam lech vung da ve.
+        """
+        try:
+            left = getattr(self, "_left_frame", None)
+            if left is None:
+                return
+            self.root.update_idletasks()
+            left_h = left.winfo_height()
+            if left_h < 200:
+                return  # chua map xong, doi lan Configure sau
+            banner_h = 0
+            if self._health_banner_visible:
+                banner_h = self.health_banner.winfo_reqheight() + 8
+            # Chieu cao co dinh (khong tinh video + Lich su): nut MO
+            # CAMERA + trang thai + 3 chip + nut Nhat ky + cac pady
+            # + 20 px pady cua Canvas trong the video.
+            fixed = (
+                banner_h
+                + self.btn_start_big.winfo_reqheight() + 8
+                + self._status_row.winfo_reqheight() + 16
+                + self._chips_row.winfo_reqheight() + 4
+                + self._btn_log.winfo_reqheight() + 6
+                + 6  # pady tren cua the Lich su
+                + 20)  # pady cua Canvas trong the video
+            budget = left_h - fixed  # danh cho video + the Lich su
+            chrome = (self._hist_card.winfo_reqheight()
+                      - self.history_list.winfo_reqheight())
+            rows_now = max(1, int(self.history_list["height"]))
+            row_h = max(10, self.history_list.winfo_reqheight() // rows_now)
+            rows = 6
+            canvas_h = budget - (chrome + rows * row_h)
+            if canvas_h < 200:
+                # Chat cho: giam dong Lich su, giu video >= 200 px.
+                rows = max(2, (budget - 200 - chrome) // row_h)
+                canvas_h = budget - (chrome + rows * row_h)
+            canvas_h = max(160, min(480, int(canvas_h)))
+            if int(self.canvas["height"]) != canvas_h:
+                self.canvas.configure(height=canvas_h)
+            if int(self.history_list["height"]) != rows:
+                self.history_list.configure(height=rows)
+        except Exception as e:
+            log.warning("Khong tinh duoc chieu cao video: %s", e)
 
     # ---------- The thu gon (collapsible) — v5 ----------
     def _collapsible(self, parent, title):
@@ -1084,9 +1159,12 @@ class CameraApp:
                 if self.running and self._hint_visible:
                     hint.pack_forget()
                     self._hint_visible = False
+                    # v9: hang trang thai thap di -> tinh lai video.
+                    self.root.after_idle(self._fit_video_height)
                 elif not self.running and not self._hint_visible:
                     hint.pack(side="left", padx=10)
                     self._hint_visible = True
+                    self.root.after_idle(self._fit_video_height)
             except Exception:
                 pass
 
@@ -1889,6 +1967,8 @@ class CameraApp:
                 self.health_banner.pack(fill="x", pady=(0, 8),
                                         before=self._video_card)
                 self._health_banner_visible = True
+                # v9: banner chiem them cho doc -> tinh lai video.
+                self.root.after_idle(self._fit_video_height)
         except Exception:
             pass
 
@@ -1897,6 +1977,7 @@ class CameraApp:
             if self._health_banner_visible:
                 self.health_banner.pack_forget()
                 self._health_banner_visible = False
+                self.root.after_idle(self._fit_video_height)
         except Exception:
             pass
 
