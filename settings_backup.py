@@ -46,6 +46,8 @@ KNOWN_KEYS = frozenset({
     "weekly_digest_enabled", "last_weekly_digest_date",
     "cameras", "update_check_enabled", "last_update_check_date",
     "detector_backend",
+    # v18: luon bat — thu nho xuong khay + khoi dong cung Windows.
+    "minimize_to_tray", "autostart",
 })
 
 

@@ -51,6 +51,11 @@ a = Analysis(
         "PIL",
         "numpy",
         "requests",
+        # v18: icon khay he thong (pystray import dong trong tray.py
+        # nen PyInstaller khong tu thay — gom vao day neu da cai
+        # pystray luc build; thieu thi build van chay, .exe se dung
+        # fallback Tkinter nhu khi chay tu source khong co pystray).
+        "pystray",
     ],
     hookspath=[],
     hooksconfig={},

@@ -118,6 +118,18 @@ try:
 except Exception:
     history_tools_mod = None
 
+# v18: khay he thong + khoi dong cung Windows (thuan tuy, khong
+# can Tkinter; tray.py tu fallback neu thieu pystray).
+try:
+    import tray as tray_mod
+except Exception:
+    tray_mod = None
+
+try:
+    import autostart as autostart_mod
+except Exception:
+    autostart_mod = None
+
 # v14: theo doi nhieu nguoi + loc thu vat (thuan tuy, khong can
 # Tkinter). tracker.py giu 1 DetectorState rieng / nguoi;
 # fall_detection.py (sau khi go demo vao main()) cho ham
@@ -258,6 +270,13 @@ DEFAULT_CONFIG = {
     # last_update_check_date: ngay YYYY-MM-DD da kiem tra gan nhat.
     "update_check_enabled": True,
     "last_update_check_date": "",
+    # --- v18: luon bat (khay he thong + khoi dong cung Windows) ---
+    # minimize_to_tray: dong cua so (nut X) thi an xuong khay he
+    # thong thay vi thoat (mac dinh bat); "Thoat" o menu khay moi
+    # thoat that. autostart: ghi khoa Run vao Registry de mo may
+    # la chay (Windows; mac dinh tat).
+    "minimize_to_tray": True,
+    "autostart": False,
 }
 
 THEMES = {
@@ -406,6 +425,9 @@ def load_config():
     # v11: kiem tra ban moi - chi giu gia tri hop le.
     cfg["update_check_enabled"] = bool(cfg.get("update_check_enabled", True))
     cfg["last_update_check_date"] = str(cfg.get("last_update_check_date") or "")
+    # v18: luon bat — gia tri nao khong phai bool thi ve mac dinh.
+    cfg["minimize_to_tray"] = bool(cfg.get("minimize_to_tray", True))
+    cfg["autostart"] = bool(cfg.get("autostart", False))
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -475,6 +497,14 @@ class CameraApp:
         self.theme = THEMES[self.theme_name]
 
         self.running = False
+        # v18: khay he thong — _tray: TrayController (None neu chua
+        # tao / thieu pystray); _tray_hidden: cua so dang an xuong
+        # khay; _quitting: dang thoat that (menu khay "Thoat");
+        # _restore_win: cua so khoi phuc Tkinter khi thieu pystray.
+        self._tray = None
+        self._tray_hidden = False
+        self._quitting = False
+        self._restore_win = None
         self.cap = None
         self.model = None
         self.pose = None
@@ -1099,6 +1129,26 @@ class CameraApp:
             settings_body,
             text="Không cử động mặc định 300 giây = 5 phút. Bật 'Chế độ test' để test "
                  "nhanh trong 30 giây, tắt đi khi dùng thật. YOLO mỗi 3 frame thì nhẹ CPU.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
+        # v18: luon bat — thu nho xuong khay + khoi dong cung Windows.
+        self.tray_var = tk.BooleanVar(value=bool(self.config.get("minimize_to_tray", True)))
+        ui_kit.make_switch(
+            settings_body, "Thu nhỏ xuống khay hệ thống khi đóng cửa sổ",
+            self.tray_var).pack(anchor="w", padx=12, pady=2)
+        self.autostart_var = tk.BooleanVar(value=bool(self.config.get("autostart", False)))
+        ui_kit.make_switch(
+            settings_body, "🚀  Khởi động cùng Windows",
+            self.autostart_var).pack(anchor="w", padx=12, pady=2)
+        self.autostart_status_text = tk.StringVar(value="")
+        ui_kit.make_label(
+            settings_body, textvariable=self.autostart_status_text,
+            kind="muted").pack(anchor="w", padx=12, pady=(0, 2))
+        ui_kit.make_label(
+            settings_body,
+            text="Đóng cửa sổ (nút X) thì app ẩn xuống khay hệ thống, vẫn giám "
+                 "sát — bấm chuột phải icon khay để mở lại / thoát. "
+                 "Khởi động cùng Windows ghi khóa Run vào Registry "
+                 "(HKCU\\...\\Run\\CameraAI); tắt đi thì xóa khóa.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
         # v13: sao luu / khoi phuc cai dat. File sao luu KHONG chua
         # token Telegram / chat ID / ma ban quyen (xem settings_backup.py).
@@ -1749,7 +1799,15 @@ class CameraApp:
                 pass
             self.config["test_mode"] = bool(self.test_var.get())
             self.config["license_key"] = self.entry_license.get().strip()
+            # v18: luon bat — luu 2 toggle moi, ap dung khoa Run
+            # ngay (chi ghi Registry khi toggle thay doi y muon;
+            # loi Registry thi chi log + hien ghi chu, van luu
+            # cac cai dat khac binh thuong).
+            self.config["minimize_to_tray"] = bool(self.tray_var.get())
+            _autostart_new = bool(self.autostart_var.get())
+            self.config["autostart"] = _autostart_new
             save_config(self.config)
+            self._apply_autostart(_autostart_new)
             self._update_license_label()
             self._update_telegram_label()
             messagebox.showinfo("Thanh cong", "Da luu cai dat!")
@@ -1762,6 +1820,32 @@ class CameraApp:
             log.warning("Loi luu cai dat: %s", e)
             messagebox.showerror("Loi", f"Khong luu duoc cai dat: {e}")
             return False
+
+    # ---------- v18: khoi dong cung Windows ----------
+    def _apply_autostart(self, enabled):
+        """Ghi/xoa khoa Run theo toggle 'Khoi dong cung Windows'.
+        Tra True neu ap dung duoc (hoac khong co winreg — luc do
+        chi luu config, hien ghi chu). Khong bao gio raise."""
+        if autostart_mod is None:
+            return False
+        try:
+            ok = autostart_mod.set_autostart(enabled)
+        except Exception as e:
+            log.warning("Loi ap dung khoi dong cung Windows: %s", e)
+            return False
+        try:
+            if ok:
+                self.autostart_status_text.set(
+                    "Khởi động cùng Windows: ĐÃ BẬT — app sẽ tự mở khi mở máy."
+                    if enabled else
+                    "Khởi động cùng Windows: ĐÃ TẮT — đã xóa khóa Run.")
+            else:
+                self.autostart_status_text.set(
+                    "Khởi động cùng Windows: KHÔNG áp dụng được trên máy này "
+                    "(chỉ hỗ trợ Windows).")
+        except Exception:
+            pass
+        return ok
 
     # ---------- v13: sao luu / khoi phuc cai dat ----------
     def _backup_settings(self):
@@ -1851,6 +1935,8 @@ class CameraApp:
             self.alarm_var.set(bool(self.config.get("alarm_sound", True)))
             self.record_var.set(bool(self.config.get("record_video", True)))
             self.audio_var.set(bool(self.config.get("audio_enabled", False)))
+            self.tray_var.set(bool(self.config.get("minimize_to_tray", True)))
+            self.autostart_var.set(bool(self.config.get("autostart", False)))
         except Exception:
             pass
         self._update_license_label()
@@ -3056,6 +3142,7 @@ class CameraApp:
         self.log("Bat dau giam sat")
         self.worker = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker.start()
+        self._refresh_tray()  # v18: icon khay xanh la
 
     def stop(self):
         self.running = False
@@ -3073,6 +3160,7 @@ class CameraApp:
         except Exception:
             pass
         self._hide_health_banner()
+        self._refresh_tray()  # v18: icon khay xam (da dung)
         self.health_text.set("Sức khỏe hệ thống: ○ Đã dừng")
         # v12: xoa detector (hop cu khong duoc dung lai lan sau).
         self.person_detector = None
@@ -3215,9 +3303,155 @@ class CameraApp:
                        if track_id is not None else "")
                 self.log(f"Đã leo thang cảnh báo {kind}{who} cho người thứ 2")
 
-    def _on_close(self):
+    # ---------- v18: khay he thong (luon bat) ----------
+    def _tray_state(self):
+        """(running, co loi) de ve icon khay. Loi = banner do suc
+        khoe dang hien."""
+        has_error = bool(getattr(self, "_health_banner_visible", False))
+        return bool(self.running), has_error
+
+    def _ensure_tray(self):
+        """Tao TrayController (lan dau can). Tra None neu thieu
+        pystray/Pillow — luc do app dung cua so khoi phuc Tkinter."""
+        if self._tray is not None:
+            return self._tray
+        if tray_mod is None:
+            return None
+        try:
+            self._tray = tray_mod.TrayController(
+                on_show=self._show_from_tray,
+                on_toggle=self._tray_toggle_monitoring,
+                on_quit=self._quit_from_tray,
+                root=self.root)
+        except Exception as e:
+            log.warning("Khong tao duoc tray: %s", e)
+            self._tray = None
+        return self._tray
+
+    def _refresh_tray(self):
+        """Cap nhat icon khay theo trang thai hien tai (chi khi
+        dang an xuong khay). Khong bao gio raise."""
+        try:
+            if self._tray is not None and self._tray_hidden:
+                running, has_error = self._tray_state()
+                self._tray.update(running, has_error)
+        except Exception:
+            pass
+
+    def _hide_to_tray(self):
+        """An cua so xuong khay he thong (nut X). Neu khong co
+        pystray thi dung cua so khoi phuc Tkinter nho (fallback)."""
+        self._tray_hidden = True
+        running, has_error = self._tray_state()
+        tray = self._ensure_tray()
+        shown = False
+        if tray is not None:
+            try:
+                shown = tray.show(running, has_error)
+            except Exception as e:
+                log.warning("Khong hien duoc icon khay: %s", e)
+                shown = False
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        if not shown:
+            self._show_restore_window()
+        self.log("Da an app xuong khay he thong (van giam sat)"
+                 if self.running else "Da an app xuong khay he thong")
+
+    def _show_restore_window(self):
+        """Fallback khi thieu pystray: cua so nho luon noi tren cung
+        co nut mo lai app (an khi mo lai / thoat that)."""
+        try:
+            if self._restore_win is not None:
+                try:
+                    self._restore_win.deiconify()
+                    self._restore_win.lift()
+                except Exception:
+                    pass
+                return
+            win = tk.Toplevel(self.root)
+            win.title("Camera AI")
+            win.attributes("-topmost", True)
+            win.resizable(False, False)
+            ui_kit.make_label(win, text="Camera AI đang chạy ẩn",
+                              kind="body").pack(padx=16, pady=(12, 4))
+            ui_kit.make_button(win, text="Mở lại Camera AI",
+                               kind="confirm",
+                               command=self._show_from_tray).pack(
+                padx=16, pady=(4, 12))
+            win.protocol("WM_DELETE_WINDOW", self._show_from_tray)
+            self._restore_win = win
+        except Exception as e:
+            log.warning("Khong mo duoc cua so khoi phuc: %s", e)
+
+    def _show_from_tray(self):
+        """Mo lai cua so chinh tu khay / cua so khoi phuc."""
+        try:
+            if self._restore_win is not None:
+                try:
+                    self._restore_win.destroy()
+                except Exception:
+                    pass
+                self._restore_win = None
+        except Exception:
+            pass
+        self._tray_hidden = False
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+        self._refresh_tray()
+
+    def _tray_toggle_monitoring(self):
+        """Menu khay: Bat dau / Dung giam sat (TrayController dua ve
+        thread Tk qua root.after nen goi start()/stop() an toan)."""
+        try:
+            if self.running:
+                self.stop()
+            else:
+                self.start()
+        except Exception as e:
+            log.warning("Loi doi trang thai giam sat tu khay: %s", e)
+        self._refresh_tray()
+
+    def _quit_from_tray(self):
+        """Thoat that tu menu khay: an icon, dung giam sat, dong app."""
+        self._quitting = True
+        self._quit_app()
+
+    def _quit_app(self):
+        """Dong app that (an tray + dong cua so khoi phuc + dung
+        giam sat + huy cua so chinh)."""
+        try:
+            if self._tray is not None:
+                self._tray.hide()
+        except Exception:
+            pass
+        try:
+            if self._restore_win is not None:
+                self._restore_win.destroy()
+        except Exception:
+            pass
+        self._tray_hidden = False
         self.stop()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _on_close(self):
+        # v18: mac dinh an xuong khay thay vi thoat (van giam sat).
+        # Chi thoat that khi chon "Thoat" o menu khay hoac tat
+        # "Thu nho xuong khay" trong Cai dat.
+        if (not self._quitting
+                and self.config.get("minimize_to_tray", True)):
+            self._hide_to_tray()
+            return
+        self._quit_app()
 
     # ---------- Gui canh bao ----------
     def _beep_if_enabled(self):
@@ -3383,6 +3617,7 @@ class CameraApp:
                 self.health_banner.pack(fill="x", pady=(0, 8),
                                         before=self._video_card)
                 self._health_banner_visible = True
+                self._refresh_tray()  # v18: icon khay do (co loi)
                 # v9: banner chiem them cho doc -> tinh lai video.
                 self.root.after_idle(self._fit_video_height)
         except Exception:
@@ -3393,6 +3628,7 @@ class CameraApp:
             if self._health_banner_visible:
                 self.health_banner.pack_forget()
                 self._health_banner_visible = False
+                self._refresh_tray()  # v18: het loi -> icon khay xanh
                 self.root.after_idle(self._fit_video_height)
         except Exception:
             pass

@@ -31,3 +31,9 @@ customtkinter==5.2.2  # giao dien v5; thieu thi app van chay bang ttk (fallback)
 # ve Torch + ghi log, khong crash. Chi do tren may that moi biet
 # ONNX co nhanh hon Torch khong (xem TEST_REPORT_v12.md).
 # onnxruntime>=1.17
+# --- v18, tuy chon: icon khay he thong (pystray) ---
+# Muon an app xuong khay he thong khi dong cua so thi cai pystray:
+#   pip install pystray
+# Thieu pystray thi app van chay: dong cua so se hien cua so khoi
+# phuc Tkinter nho thay vi icon khay (xem tray.py + TEST_REPORT_v18.md).
+# pystray>=0.19

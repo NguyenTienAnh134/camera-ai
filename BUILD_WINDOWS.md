@@ -105,6 +105,56 @@ Bộ cài đặt sẽ:
   App sẽ tự báo có bản mới cho user đang dùng bản cũ (v11, xem
   `updater.py`).
 
+## 1b. Luôn bật — khay hệ thống, khởi động cùng Windows, watcher (v18)
+
+App giám sát phải chạy liên tục cả khi user đóng cửa sổ, khởi động
+lại máy, hoặc app crash:
+
+### Khay hệ thống (system tray)
+
+- Đóng cửa sổ (nút X) thì app **ẩn xuống khay hệ thống** thay vì
+  thoát (mặc định bật, tắt trong Cài đặt → “Thu nhỏ xuống khay hệ
+  thống khi đóng cửa sổ”). Icon khay đổi màu theo trạng thái:
+  xanh lá = đang giám sát, đỏ = lỗi / mất camera, xám = đã dừng.
+- Bấm chuột phải icon khay: “Mở Camera AI” (mở lại cửa sổ),
+  “Bắt đầu / Dừng giám sát”, “Thoát” (thoát thật).
+- Cần cài `pystray` (`pip install pystray`, xem requirements.txt).
+  Thiếu pystray thì app vẫn chạy: đóng cửa sổ sẽ hiện cửa sổ khôi
+  phục Tkinter nhỏ (“Camera AI đang chạy ẩn” + nút “Mở lại”).
+
+### Khởi động cùng Windows
+
+- Bật trong Cài đặt → “Khởi động cùng Windows”: app ghi khóa Run
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CameraAI`
+  trỏ tới `CameraAI.exe` đã cài (hoặc `pythonw app.py` khi chạy từ
+  source). Tắt đi thì app tự xóa khóa.
+- Khác với tùy chọn “Mở Camera AI cùng Windows” lúc cài đặt (tạo
+  shortcut trong thư mục Startup): 2 cách độc lập, bật 1 trong 2 là
+  đủ, bật cả 2 cũng không sao (app chỉ mở 1 lần).
+- Lưu ý khi gỡ cài đặt: bộ cài đặt KHÔNG tự xóa khóa Run (xem ghi
+  chú trong `installer/CameraAI.iss`) — trước khi gỡ, tắt toggle
+  trong app, hoặc xóa tay giá trị `CameraAI` ở Registry (regedit).
+
+### Watcher — tự khởi động lại khi app crash
+
+`watcher.py` (gốc repo, chỉ dùng thư viện chuẩn) là script giám sát
+riêng, chạy độc lập với app:
+
+```cmd
+python watcher.py
+```
+
+- Tự tìm `CameraAI.exe` cạnh nó, không có thì chạy `python app.py`.
+- App thoát sạch (mã 0, user tắt chủ động) → watcher dừng, không
+  khởi động lại. App crash (mã khác 0) → chờ 10 giây rồi khởi động
+  lại, tối đa 5 lần, sau đó dừng + ghi log (`watcher.log`).
+- Tùy chọn: `python watcher.py --max-restarts 3 --backoff 30`.
+- Khi dùng bản đã cài đặt: copy `watcher.py` vào thư mục cài đặt
+  (cạnh `CameraAI.exe`), tạo shortcut Desktop trỏ tới
+  `pythonw watcher.py` nếu muốn chạy app qua watcher thay vì chạy
+  `.exe` trực tiếp. Watcher KHÔNG được đóng gói vào bộ cài đặt
+  (chỉ là file script đi kèm repo).
+
 ## 2. Trước khi bán — checklist
 
 - [x] Thêm màn hình kích hoạt: dùng thử 7 ngày, sau đó nhập mã bản quyền
