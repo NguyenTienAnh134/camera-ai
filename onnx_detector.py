@@ -5,6 +5,10 @@
 #     detector.detect(frame, imgsz=640, conf=0.25)
 #         -> list [(x1, y1, x2, y2, conf), ...] theo toa do pixel
 #            cua frame goc (chi class person = 0).
+#     detector.detect(frame, imgsz, conf, classes=(0, 14, 15, 16))
+#         -> list [(x1, y1, x2, y2, conf, cls), ...] cho cac lop
+#            yeu cau (v14: loc thu vat). Mac dinh classes=None nen
+#            bench.py / validate_dataset.py khong doi hanh vi.
 #
 # - OnnxPersonDetector: chay yolov8n.onnx bang onnxruntime
 #   (CPUExecutionProvider). Tien xu ly letterbox nhu ultralytics
@@ -103,10 +107,15 @@ def letterbox(frame, imgsz):
 
 
 def _decode_yolov8_output(out, frame_w, frame_h, imgsz, scale, pad_x,
-                          pad_y, conf_thresh):
+                          pad_y, conf_thresh, classes=None):
     """Giai ma output YOLOv8 ONNX (1, 84, N): 4 toa do cx,cy,w,h +
-    80 diem lop. Chi lay class 0 (person), loc conf, doi ve toa do
-    frame goc. Tra list (x1, y1, x2, y2, conf) chua NMS."""
+    80 diem lop. Lay lop co diem CAO NHAT moi anchor (giong
+    ultralytics: b.cls la argmax), loc conf, doi ve toa do frame goc.
+    classes=None -> chi lay person (0), tra 5-tuple nhu cu.
+    classes=(0, 14, 15, 16) -> lay ca lop do, tra 6-tuple
+    (x1, y1, x2, y2, conf, cls). NMS chay RIENG tung lop: hop cho
+    trung hop nguoi khong duoc xoa nhau — loc thu vat v14 can ca 2
+    hop de tinh IoU (NMS chung 1 nhom se xoa mat 1 trong 2)."""
     import numpy as np
     arr = np.asarray(out)
     if arr.ndim == 3:
@@ -114,10 +123,19 @@ def _decode_yolov8_output(out, frame_w, frame_h, imgsz, scale, pad_x,
     if arr.ndim != 2 or arr.shape[0] < 5:
         return []
     arr = arr.transpose(1, 0)  # (N, 84)
-    scores = arr[:, 4 + 0]  # diem class 0 (person)
-    boxes = []
+    wanted = None if classes is None else set(int(c) for c in classes)
+    class_scores = arr[:, 4:]
+    best_cls = np.argmax(class_scores, axis=1)
+    best_score = class_scores[np.arange(arr.shape[0]), best_cls]
+    cands = []  # (hop, diem, lop)
     for i in range(arr.shape[0]):
-        s = float(scores[i])
+        cls = int(best_cls[i])
+        if wanted is None:
+            if cls != 0:
+                continue
+        elif cls not in wanted:
+            continue
+        s = float(best_score[i])
         if s < conf_thresh:
             continue
         cx, cy, bw, bh = (float(v) for v in arr[i, :4])
@@ -132,15 +150,20 @@ def _decode_yolov8_output(out, frame_w, frame_h, imgsz, scale, pad_x,
         y2 = max(0.0, min(float(frame_h), y2))
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue
-        boxes.append(((x1, y1, x2, y2), s))
-    if not boxes:
+        cands.append(((x1, y1, x2, y2), s, cls))
+    if not cands:
         return []
-    kept = nms([b for b, _ in boxes], [s for _, s in boxes])
     out = []
-    for i in kept:
-        (x1, y1, x2, y2), s = boxes[i]
-        out.append((int(round(x1)), int(round(y1)),
-                    int(round(x2)), int(round(y2)), float(s)))
+    by_cls = {}
+    for box, s, cls in cands:
+        by_cls.setdefault(cls, []).append((box, s))
+    for cls, items in by_cls.items():
+        kept = nms([b for b, _ in items], [s for _, s in items])
+        for i in kept:
+            (x1, y1, x2, y2), s = items[i]
+            base = (int(round(x1)), int(round(y1)),
+                    int(round(x2)), int(round(y2)), float(s))
+            out.append(base if classes is None else base + (cls,))
     return out
 
 
@@ -155,9 +178,12 @@ class OnnxPersonDetector:
         self.model_path = model_path
         self.input_name = session.get_inputs()[0].name
 
-    def detect(self, frame, imgsz=640, conf=0.25):
-        """Tra list hop person (x1, y1, x2, y2, conf) theo pixel cua
-        frame goc. Loi thi tra [] (khong raise — app van chay)."""
+    def detect(self, frame, imgsz=640, conf=0.25, classes=None):
+        """Tra list hop (x1, y1, x2, y2, conf) theo pixel cua frame
+        goc khi classes=None (chi person, nhu cu). Khi truyen classes
+        (vi du (0, 14, 15, 16)) thi tra 6-tuple (..., cls) cho cac lop
+        do — app dung de loc thu vat (v14). Loi thi tra [] (khong
+        raise — app van chay)."""
         try:
             if frame is None or getattr(frame, "shape", None) is None:
                 return []
@@ -169,7 +195,7 @@ class OnnxPersonDetector:
                 return []
             return _decode_yolov8_output(
                 out[0], w, h, int(imgsz), scale, pad_x, pad_y,
-                float(conf))
+                float(conf), classes=classes)
         except Exception:
             return []
 
@@ -186,19 +212,29 @@ class TorchPersonDetector:
         self.model = model
         self.model_path = model_path
 
-    def detect(self, frame, imgsz=640, conf=0.25):
+    def detect(self, frame, imgsz=640, conf=0.25, classes=None):
+        """Cung hop dong nhu OnnxPersonDetector.detect: classes=None
+        -> 5-tuple person-only; truyen classes -> 6-tuple (..., cls)."""
         try:
             if frame is None:
                 return []
+            wanted = None if classes is None else set(
+                int(c) for c in classes)
             results = self.model(frame, imgsz=int(imgsz),
                                  conf=float(conf), verbose=False)
             boxes = []
             for r in results:
                 for b in r.boxes:
-                    if int(b.cls[0]) != 0:
+                    cls = int(b.cls[0])
+                    if wanted is None:
+                        if cls != 0:
+                            continue
+                    elif cls not in wanted:
                         continue
                     x1, y1, x2, y2 = map(int, b.xyxy[0])
-                    boxes.append((x1, y1, x2, y2, float(b.conf[0])))
+                    item = (x1, y1, x2, y2, float(b.conf[0]))
+                    boxes.append(item if classes is None
+                                 else item + (cls,))
             return boxes
         except Exception:
             return []

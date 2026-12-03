@@ -209,6 +209,30 @@ def enhance_dark_frame(frame):
         return frame
 
 
+# --- v14: khi nao thi tang sang ban dem ---
+# Chi tang sang khi DONG THOI: dang la ban dem, nguoi dung bat
+# night_enhance (mac dinh True), va frame that su toi (do sang
+# trung binh < 60). Frame sang thi khong tang — CLAHE tren frame
+# sang chi them nhieu, khong giup detect. Ham thuan tuy de test.
+DARK_FRAME_MEAN = 60.0
+
+
+def should_enhance_dark(mean_brightness, is_night, night_enhance=True,
+                        dark_threshold=DARK_FRAME_MEAN):
+    """True neu frame nen duoc tang sang truoc khi detect.
+    mean_brightness: do sang trung binh cua frame (0-255).
+    is_night: co dang trong khung gio dem khong.
+    night_enhance: cau hinh cua nguoi dung (tat thi khong bao gio tang)."""
+    try:
+        if not night_enhance:
+            return False
+        if not is_night:
+            return False
+        return float(mean_brightness) < float(dark_threshold)
+    except Exception:
+        return False
+
+
 def box_aspect(x1, y1, x2, y2):
     """Ti le rong/cao cua hop. Nguoi dung: cao > rong. Nguoi nam: rong > cao."""
     w = x2 - x1

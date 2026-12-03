@@ -118,6 +118,21 @@ try:
 except Exception:
     history_tools_mod = None
 
+# v14: theo doi nhieu nguoi + loc thu vat (thuan tuy, khong can
+# Tkinter). tracker.py giu 1 DetectorState rieng / nguoi;
+# fall_detection.py (sau khi go demo vao main()) cho ham
+# is_animal_overlap thuan tuy.
+try:
+    import tracker as tracker_mod
+except Exception:
+    tracker_mod = None
+
+try:
+    from fall_detection import ANIMAL_CLASS_IDS, is_animal_overlap
+except Exception:
+    ANIMAL_CLASS_IDS = (14, 15, 16)
+    is_animal_overlap = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
@@ -126,7 +141,7 @@ from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
     AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
     is_night_time, is_valid_person_box, pose_is_lying,
-    should_run_detection,
+    should_enhance_dark, should_run_detection,
 )
 
 logging.basicConfig(
@@ -170,6 +185,10 @@ DEFAULT_CONFIG = {
     "night_start": 22,
     "night_end": 5,
     "night_out_time": 2.0,
+    # --- v14: tang sang ban dem (CLAHE) truoc khi detect khi frame
+    # toi. Tat thi ban dem van bao nhanh hon (night_out_time) nhung
+    # khong tang sang — phong sang san thi khong can tang.
+    "night_enhance": True,
     "safe_zone_polygon": [],
     "bed_zone": [],
     # --- v4.1 ---
@@ -287,6 +306,8 @@ def load_config():
             cfg[key] = int(cfg.get(key, default)) % 24
         except Exception:
             cfg[key] = default
+    # v14: tang sang ban dem — tat thi khong bao gio tang sang.
+    cfg["night_enhance"] = bool(cfg.get("night_enhance", True))
     cfg["audio_enabled"] = bool(cfg.get("audio_enabled", False))
     cfg["second_chat_id"] = str(cfg.get("second_chat_id") or "")
     cfg["test_mode"] = bool(cfg.get("test_mode", False))
@@ -418,6 +439,16 @@ class CameraApp:
         self.fps = 0.0
         self.detector = None
         self.manager = None
+        # v14: theo doi nhieu nguoi (1 DetectorState / nguoi) thay
+        # cho detector don toan cuc. self.detector van giu state
+        # cua track lon nhat (nguoi gan camera nhat) de code cu
+        # (_trigger_urgent fallback) van chay.
+        self.tracker = None
+        # v14: frame vua roi co duoc tang sang ban dem khong (hien
+        # chi bao o the Trang thai); _last_animal_log chong spam
+        # log khi loc thu vat (ghi toi da 1 lan / 10 giay).
+        self._night_enhanced = False
+        self._last_animal_log = 0.0
         self.history = AlertHistory()
         self.recorder = VideoClipRecorder()
         self._last_photo_path = None
@@ -2299,12 +2330,15 @@ class CameraApp:
             self._selected_camera(), multi=len(self.cameras) > 1)
 
     def _new_cam_runtime(self):
-        """Tao trang thai rieng cho camera dang chon: DetectorState +
-        AlertManager + dong ho + text leo thang. Moi camera co dong
-        ho te nga / ra khoi vung / khong cu dong rieng, khong lan
-        nhau khi chuyen camera."""
+        """Tao trang thai rieng cho camera dang chon: PersonTracker
+        (v14: 1 DetectorState / nguoi) + AlertManager + dong ho +
+        text leo thang. Moi camera co dong ho te nga / ra khoi vung /
+        khong cu dong rieng, khong lan nhau khi chuyen camera.
+        Neu thieu tracker.py thi "tracker" la None va worker loop
+        ve DetectorState don nhu cu (van chay, chi khong tach
+        duoc 2 nguoi)."""
         cam = self._selected_camera()
-        detector = DetectorState(
+        state_kwargs = dict(
             fall_time=float(self.config["fall_time"]),
             out_time=self._eff_out,
             inactivity_time=self._eff_inactivity,
@@ -2319,6 +2353,18 @@ class CameraApp:
             night_out_time=float(self.config.get("night_out_time", 2.0)),
             missing_zone_time=float(
                 self.config.get("missing_zone_time", 10.0)))
+
+        def _make_state():
+            return DetectorState(**state_kwargs)
+
+        tracker = None
+        if tracker_mod is not None:
+            tracker = tracker_mod.PersonTracker(_make_state)
+            tracker.update_zone(
+                tuple(cam.get("safe_zone",
+                              list(DEFAULT_CONFIG["safe_zone"]))),
+                [list(p) for p in cam.get("safe_zone_polygon", [])],
+                list(cam.get("bed_zone", [])))
         manager = AlertManager(
             repeat=ALERT_REPEAT, interval=ALERT_INTERVAL,
             cooldown=ALERT_COOLDOWN,
@@ -2329,7 +2375,8 @@ class CameraApp:
             escalation_sender=self._escalation_sender,
             escalation_minutes=float(
                 self.config.get("escalation_minutes", 5.0)))
-        return {"detector": detector, "manager": manager,
+        return {"tracker": tracker, "detector": _make_state(),
+                "manager": manager,
                 "last_alert_text": {}, "last_alert_photo": {},
                 "timers": None}
 
@@ -2631,6 +2678,10 @@ class CameraApp:
             runtime = self._new_cam_runtime()
             self._cam_states[self._cam_index] = runtime
         self.detector = runtime["detector"]
+        # v14: tracker nhieu nguoi (None neu thieu tracker.py thi
+        # worker loop ve DetectorState don nhu cu).
+        self.tracker = runtime.get("tracker")
+        self._night_enhanced = False
         self.manager = runtime["manager"]
         self._last_alert_text = runtime["last_alert_text"]
         self._last_alert_photo = runtime["last_alert_photo"]
@@ -2814,18 +2865,26 @@ class CameraApp:
                 args=(video_path, text, kind), daemon=True).start()
         return True
 
-    def _trigger_urgent(self, frame, fall_seconds):
+    def _trigger_urgent(self, frame, fall_seconds, state_obj=None,
+                        name=""):
         """v4: bao KHAN khi nam lau sau te (1 lan / su kien). Gui cho
         chat chinh (dot 3 lan nhu canh bao thuong) VA cho nguoi thu 2
-        ngay lap tuc (khong doi leo thang 5 phut)."""
-        if self.manager is None or self.detector is None:
+        ngay lap tuc (khong doi leo thang 5 phut).
+        v14: state_obj = DetectorState cua track dang bao (de danh
+        dau urgent tren dung track do); name = "Nguoi 2 " khi co
+        > 1 nguoi trong khung hinh. Khong truyen thi dung
+        self.detector nhu cu (tuong thich 1 nguoi)."""
+        if self.manager is None:
             return False
-        text = (f"🚨 KHẨN: Người bị ngã đã nằm yên "
+        state = state_obj if state_obj is not None else self.detector
+        if state is None:
+            return False
+        text = (f"🚨 KHẨN: {name}Người bị ngã đã nằm yên "
                 f"{int(fall_seconds)} giây mà chưa tự dậy được! "
                 f"Hãy kiểm tra ngay.")
         ok = self._trigger_alert("urgent", text, frame)
         if ok:
-            self.detector.mark_urgent_sent()
+            state.mark_urgent_sent()
             if telegram_alert is not None:
                 telegram_alert.send_to_second_chat(
                     text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
@@ -3106,6 +3165,10 @@ class CameraApp:
 
         frame_skip = max(1, int(self.config.get("frame_skip", 3)))
         last_box = None
+        # v14: hop nguoi frame detect gan nhat (ca danh sach, khong
+        # chi hop lon nhat) de tracker cap nhat moi frame, ke ca
+        # frame khong chay YOLO.
+        last_person_boxes = []
         last_detect_frame = -10 ** 9
         frame_index = 0
         fail_count = 0
@@ -3162,49 +3225,110 @@ class CameraApp:
             last_time = now
             if dt > 0:
                 self.fps = self.fps * 0.8 + (1.0 / dt) * 0.2 if self.fps else 1.0 / dt
-            # v4: ban dem + frame toi thi tang sang truoc khi detect
-            # (chi tang sang ban detect, anh goc trong recorder giu nguyen).
+            # v14: ban dem + frame toi thi tang sang truoc khi detect
+            # (night_enhance, mac dinh True). CHI tang sang BAN SAO
+            # detect_frame — frame goc (hien thi / luu clip / anh
+            # canh bao) giu nguyen mau, khong nhu truoc v14 ghi de
+            # ca frame hien thi. self.last_frame van la anh goc.
+            detect_frame = frame
+            self._night_enhanced = False
             try:
-                if is_night_time(now, int(self.config.get("night_start", 22)),
-                                 int(self.config.get("night_end", 5))):
-                    import numpy as np
-                    if float(np.mean(frame)) < 60:
-                        frame = enhance_dark_frame(frame)
-                        self.last_frame = frame
+                import numpy as np
+                night_now = is_night_time(
+                    now, int(self.config.get("night_start", 22)),
+                    int(self.config.get("night_end", 5)))
+                if should_enhance_dark(float(np.mean(frame)), night_now,
+                                       self.config.get("night_enhance", True)):
+                    detect_frame = enhance_dark_frame(frame)
+                    self._night_enhanced = True
             except Exception:
-                pass
+                detect_frame = frame
+                self._night_enhanced = False
 
             status_list = []
             pose_lying = None
             box = last_box
+            person_boxes = list(last_person_boxes)
             if should_run_detection(frame_index, frame_skip):
                 try:
                     # v12: detector thong nhat tra list hop (x1, y1,
                     # x2, y2, conf) — Torch hay ONNX deu giong nhau.
-                    boxes = detector.detect(
-                        frame,
-                        imgsz=int(self.config.get("imgsz", 640)),
-                        conf=float(self.config.get("conf", 0.25)))
-                    box = self._largest_box_from_list(boxes)
+                    # v14: xin them lop thu vat (bird 14 / cat 15 /
+                    # dog 16) de loc cho meo nam san bi nhan nham
+                    # thanh nguoi nam — tra 6-tuple (..., cls).
+                    try:
+                        boxes6 = detector.detect(
+                            detect_frame,
+                            imgsz=int(self.config.get("imgsz", 640)),
+                            conf=float(self.config.get("conf", 0.25)),
+                            classes=(0,) + tuple(ANIMAL_CLASS_IDS))
+                    except TypeError:
+                        # Detector cu khong co tham so classes.
+                        boxes6 = detector.detect(
+                            detect_frame,
+                            imgsz=int(self.config.get("imgsz", 640)),
+                            conf=float(self.config.get("conf", 0.25)))
+                    person_boxes, animal_boxes = self._split_person_animal(
+                        boxes6)
+                    if animal_boxes and is_animal_overlap is not None:
+                        kept = []
+                        dropped = 0
+                        for pb in person_boxes:
+                            if is_animal_overlap(pb, animal_boxes):
+                                dropped += 1
+                            else:
+                                kept.append(pb)
+                        if dropped:
+                            # Chong spam log: ghi toi da 1 lan / 10 giay.
+                            if now - self._last_animal_log >= 10.0:
+                                self._last_animal_log = now
+                                log.info(
+                                    "Bo qua %d hop giong thu vat "
+                                    "(trung hop cho/meo/chim)", dropped)
+                            person_boxes = kept
+                    box = self._largest_box_from_list(
+                        [tuple(b) + (0.0,) for b in person_boxes]
+                        ) if person_boxes else None
                     last_box = box
+                    last_person_boxes = list(person_boxes)
                     last_detect_frame = frame_index
                     if box is not None and self.pose is not None:
-                        pose_lying = self._pose_lying(frame)
+                        pose_lying = self._pose_lying(detect_frame)
                 except Exception as e:
                     log.warning("Loi detector frame %s: %s", frame_index, e)
                     box = last_box
+                    person_boxes = list(last_person_boxes)
             frame_index += 1
             # Hop cu qua 10 frame thi bo (nguoi da di khoi tu lau).
             if box is not None and frame_index - last_detect_frame > 10:
                 box = None
                 last_box = None
+                person_boxes = []
+                last_person_boxes = []
 
-            st = None
-            if self.detector is not None:
-                # v10: vung cua camera dang chon (self._zone /
-                # _polygon_points / _bed_zone duoc nap khi chon camera
-                # va cap nhat khi ve lai vung), khong phai khoa toan cuc.
-                zone = self._zone
+            # v10: vung cua camera dang chon (self._zone /
+            # _polygon_points / _bed_zone duoc nap khi chon camera
+            # va cap nhat khi ve lai vung), khong phai khoa toan cuc.
+            zone = self._zone
+            draw_boxes = None
+            if self.tracker is not None:
+                # v14: theo doi nhieu nguoi — moi nguoi 1
+                # DetectorState rieng, dong ho doc lap.
+                self.tracker.update_zone(
+                    zone, [list(p) for p in self._polygon_points],
+                    list(self._bed_zone))
+                track_results = self.tracker.update(
+                    person_boxes, 640, 480, now, pose_lying=pose_lying)
+                draw_boxes = []
+                for tr in track_results:
+                    if tr["box"] is None:
+                        continue
+                    label = (f"N{tr['track_id']}"
+                             if self.tracker.active_count > 1 else None)
+                    draw_boxes.append((tr["box"], label))
+                self._handle_track_results(track_results, frame,
+                                           status_list)
+            elif self.detector is not None:
                 self.detector.safe_zone = zone
                 self.detector.safe_polygon = [list(p) for p in self._polygon_points]
                 self.detector.bed_zone = list(self._bed_zone)
@@ -3256,7 +3380,8 @@ class CameraApp:
                 if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
                     status_list.append("KHONG THAY NGUOI")
 
-            annotated = self._annotate(frame, box, zone, status_list)
+            annotated = self._annotate(frame, box, zone, status_list,
+                                       boxes=draw_boxes)
             self._put_queue(("frame", annotated, " | ".join(status_list)
                              if status_list else "BINH THUONG",
                              bool(status_list)))
@@ -3328,6 +3453,136 @@ class CameraApp:
                     best_area = area
                     best = (x1, y1, x2, y2)
         return best
+
+    def _split_person_animal(self, boxes6):
+        """v14: tach list hop 6-tuple (x1, y1, x2, y2, conf, cls)
+        thanh (person_boxes, animal_boxes), moi cai la list 4-tuple.
+        Hop 5-tuple (detector cu, khong co cls) thi coi tat ca la
+        nguoi. Chi giu hop du lon (is_valid_person_box) nhu ban cu.
+        Lop thu vat: bird 14 / cat 15 / dog 16 (xem ANIMAL_CLASS_IDS)."""
+        person_boxes, animal_boxes = [], []
+        for b in boxes6 or []:
+            try:
+                x1, y1, x2, y2 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+            except Exception:
+                continue
+            if not is_valid_person_box(x1, y1, x2, y2):
+                continue
+            cls = int(b[5]) if len(b) > 5 else 0
+            if cls in ANIMAL_CLASS_IDS:
+                animal_boxes.append((x1, y1, x2, y2))
+            elif cls == 0:
+                person_boxes.append((x1, y1, x2, y2))
+        return person_boxes, animal_boxes
+
+    def _handle_track_results(self, track_results, frame, status_list):
+        """v14: xu ly ket qua PersonTracker — canh bao tung track +
+        cap nhat chip dem nguoc + self.detector. 1 nguoi thi hanh vi
+        giong het ban cu (khong ten nguoi trong text, dong ho nhu cu).
+        > 1 nguoi thi canh bao ghi ten track ('Nguoi 2 ...'), chip
+        dem nguoc lay track gap nhat, ack chi xoa khi KHONG track
+        nao con trong tinh trang do."""
+        if not track_results:
+            self._last_timers = None
+            return
+        multi = self.tracker is not None and self.tracker.active_count > 1
+        # Chip dem nguoc: lay so lon nhat giua cac track (track gap
+        # nhat) de nguoi dung thay ngay muc nguy hiem cao nhat.
+        self._last_timers = {
+            "inactive_seconds": max(
+                (tr["state"].get("inactive_seconds", 0.0)
+                 for tr in track_results), default=0.0),
+            "inactive_target": self._eff_inactivity,
+            "outside_seconds": max(
+                (tr["state"].get("outside_seconds", 0.0)
+                 for tr in track_results), default=0.0),
+            "outside_target": max(
+                (tr["state"].get("out_time_effective", self._eff_out)
+                 for tr in track_results), default=self._eff_out),
+            "missing_seconds": max(
+                (tr["state"].get("missing_seconds", 0.0)
+                 for tr in track_results), default=0.0),
+            "person_found": any(
+                tr["state"].get("person_found", False)
+                for tr in track_results),
+            "fall_seconds": max(
+                (tr["state"].get("fall_seconds", 0.0)
+                 for tr in track_results), default=0.0),
+            "fall_target": float(self.config.get("fall_time", 3.0)),
+        }
+        # self.detector = state cua track co hop lon nhat (nguoi gan
+        # camera nhat) — code cu doc self.detector van thay nguoi chinh.
+        largest = None
+        largest_area = 0
+        for tr in track_results:
+            if tr["box"] is None:
+                continue
+            x1, y1, x2, y2 = tr["box"]
+            area = (x2 - x1) * (y2 - y1)
+            if area > largest_area:
+                largest_area = area
+                largest = tr
+        if largest is not None:
+            self.detector = largest.get("state_obj")
+        for tr in track_results:
+            st = tr["state"]
+            tid = tr["track_id"]
+            name = (self.tracker.person_label(tid)
+                    if self.tracker is not None else "")
+            suffix = f" (Người {tid})" if multi else ""
+            if st.get("person_found") and st.get("valid_box"):
+                if st.get("lying"):
+                    status_list.append("TE NGA!" + suffix)
+                    self._trigger_alert(
+                        "fall", f"CANH BAO: {name}Phat hien te nga!",
+                        frame)
+                # v4: nam lau sau te -> bao KHAN (1 lan / su kien)
+                if st.get("urgent_due"):
+                    status_list.append("KHAN: NAM LAU SAU TE!" + suffix)
+                    self._trigger_urgent(
+                        frame, st["fall_seconds"],
+                        state_obj=tr.get("state_obj"), name=name)
+                if st.get("inactive"):
+                    status_list.append("KHONG CU DONG LAU!" + suffix)
+                    self._trigger_alert(
+                        "inactive",
+                        f"CANH BAO: {name}Khong cu dong lau!", frame)
+            # v4.1: roi vung phai bao CA KHI khong thay nguoi nua
+            # (nguoi di khoi khung hinh / di ra khoi phong).
+            if st.get("outside"):
+                if st.get("person_found"):
+                    status_list.append("ROI VUNG AN TOAN!" + suffix)
+                    self._trigger_alert(
+                        "zone",
+                        f"CANH BAO: {name}Roi khoi vung an toan!", frame)
+                else:
+                    if "KHONG THAY NGUOI - ROI VUNG!" not in status_list:
+                        status_list.append("KHONG THAY NGUOI - ROI VUNG!")
+                    self._trigger_alert(
+                        "zone",
+                        f"CANH BAO: {name}Khong thay nguoi trong vung "
+                        "an toan (co the da roi khoi phong)!", frame)
+            if (not st.get("person_found")
+                    and st.get("missing_seconds", 0.0) >= 2.0
+                    and "KHONG THAY NGUOI" not in status_list):
+                status_list.append("KHONG THAY NGUOI")
+        # Xoa ack: giong ban cu khi chi co 1 nguoi, nhung voi nhieu
+        # nguoi thi chi xoa khi KHONG track nao con trong tinh trang
+        # do (track khac van dang te nga thi khong duoc xoa ack).
+        # fall / inactive: chi xet khi co it nhat 1 track thay nguoi
+        # (nhu ban cu); zone: xet ca khi khong thay nguoi (nhu ban cu).
+        if telegram_alert is not None:
+            states = [tr["state"] for tr in track_results]
+            any_valid = any(s.get("person_found") and s.get("valid_box")
+                            for s in states)
+            if any_valid:
+                if not any(s.get("fall_seconds", 0.0) > 0 for s in states):
+                    telegram_alert.clear_ack("fall")
+                if not any(s.get("inactive_seconds", 0.0) >= 1.0
+                           for s in states):
+                    telegram_alert.clear_ack("inactive")
+            if not any(s.get("outside_seconds", 0.0) > 0 for s in states):
+                telegram_alert.clear_ack("zone")
 
     def _largest_box_from_list(self, boxes):
         """v12: hop lon nhat trong list (x1, y1, x2, y2, conf) ma
@@ -3473,7 +3728,10 @@ class CameraApp:
             log.warning("Loi MediaPipe Pose: %s", e)
             return None
 
-    def _annotate(self, frame, box, zone, status_list):
+    def _annotate(self, frame, box, zone, status_list, boxes=None):
+        # v14: boxes = list (box, label) cua moi track dang thay
+        # (label "N1"/"N2" khi co > 1 nguoi). boxes=None thi ve hop
+        # don nhu cu (tuong thich fallback 1 nguoi / code cu).
         # v4: vung an toan polygon (neu co) thi ve polygon, khong thi chu nhat.
         # v10: polygon/vung giuong cua camera dang chon.
         poly = self._polygon_points
@@ -3517,11 +3775,16 @@ class CameraApp:
                          int(self.config.get("night_end", 5))):
             cv2.putText(frame, "BAN DEM - bao nhanh khi ra khoi vung", (30, 80),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-        if box is not None:
-            x1, y1, x2, y2 = box
+        draw = boxes if boxes is not None else (
+            [(box, None)] if box is not None else [])
+        for b, label in draw:
+            x1, y1, x2, y2 = b
             color = (0, 0, 255) if status_list else (0, 255, 0)
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.circle(frame, ((x1 + x2) // 2, (y1 + y2) // 2), 5, color, -1)
+            if label:
+                cv2.putText(frame, label, (x1 + 4, max(16, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         if status_list:
             cv2.putText(frame, " | ".join(status_list), (30, 50),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
@@ -3580,10 +3843,16 @@ class CameraApp:
         try:
             if is_night_time(time.time(), int(self.config.get("night_start", 22)),
                              int(self.config.get("night_end", 5))):
+                # v14: frame vua roi co duoc tang sang that khong
+                # (chi khi ban dem + frame toi + night_enhance bat).
+                enhance = (" • 🌙 Tăng sáng ban đêm: Bật"
+                           if getattr(self, "_night_enhanced", False)
+                           else "")
                 self.night_text.set(
                     f"🌙 Ban đêm ({self.config.get('night_start', 22)}h-"
                     f"{self.config.get('night_end', 5)}h): ra khỏi vùng báo sau "
-                    f"{self.config.get('night_out_time', 2.0):.0f} giây")
+                    f"{self.config.get('night_out_time', 2.0):.0f} giây"
+                    f"{enhance}")
             else:
                 self.night_text.set("")
         except Exception:
