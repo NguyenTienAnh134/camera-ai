@@ -42,6 +42,7 @@ KNOWN_KEYS = frozenset({
     "health_enabled", "health_camera_down_seconds",
     "health_cooldown_minutes", "health_ping_hours",
     "digest_enabled", "digest_hour", "last_digest_date",
+    "weekly_digest_enabled", "last_weekly_digest_date",
     "cameras", "update_check_enabled", "last_update_check_date",
     "detector_backend",
 })

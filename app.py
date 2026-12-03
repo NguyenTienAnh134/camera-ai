@@ -127,6 +127,14 @@ try:
 except Exception:
     tracker_mod = None
 
+# v16: theo doi hoat dong + giac ngu hang ngay (thuan tuy, khong
+# can Tkinter). activity.py ghi theo phut vao alerts/activity.json
+# (du lieu user, khong phai repo) — xem activity.py.
+try:
+    import activity as activity_mod
+except Exception:
+    activity_mod = None
+
 try:
     from fall_detection import ANIMAL_CLASS_IDS, is_animal_overlap
 except Exception:
@@ -225,6 +233,11 @@ DEFAULT_CONFIG = {
     "digest_enabled": True,
     "digest_hour": 21,
     "last_digest_date": "",
+    # --- v16: bao cao tuan (Chu nhat 21h, dung chung digest_hour
+    # va digest_enabled; tat rieng bang weekly_digest_enabled).
+    # last_weekly_digest_date: ngay Chu nhat da gui gan nhat.
+    "weekly_digest_enabled": True,
+    "last_weekly_digest_date": "",
     # --- v10: nhieu camera (USB + RTSP) ---
     # "cameras": None = chua co danh sach -> chuyen tu cau hinh 1
     # camera cu (safe_zone... toan cuc thanh camera 1). Moi camera
@@ -355,6 +368,11 @@ def load_config():
     except Exception:
         cfg["digest_hour"] = 21
     cfg["last_digest_date"] = str(cfg.get("last_digest_date") or "")
+    # v16: bao cao tuan — tat rieng neu user chi muon bao cao ngay.
+    cfg["weekly_digest_enabled"] = bool(
+        cfg.get("weekly_digest_enabled", True))
+    cfg["last_weekly_digest_date"] = str(
+        cfg.get("last_weekly_digest_date") or "")
     # v11: kiem tra ban moi - chi giu gia tri hop le.
     cfg["update_check_enabled"] = bool(cfg.get("update_check_enabled", True))
     cfg["last_update_check_date"] = str(cfg.get("last_update_check_date") or "")
@@ -550,6 +568,26 @@ class CameraApp:
         self.btn_digest = None
         self.btn_digest_ctrl = None
         self._digest_buttons = []
+        # v16: theo doi hoat dong + giac ngu (file alerts/activity.json,
+        # du lieu user — khong phai repo). None neu thieu module.
+        self.activity = (activity_mod.ActivityStore()
+                         if activity_mod is not None else None)
+        # Phut wall-clock da ghi gan nhat + mau hoat dong moi nhat
+        # (worker loop cap nhat moi frame, chi ghi khi sang phut moi).
+        self._activity_minute = None
+        self._activity_sample = None
+        self._dashboard_last_refresh = 0.0
+        self.dash_alerts_text = tk.StringVar(
+            value="⚠️ Chưa có dữ liệu hôm nay")
+        self.dash_active_text = tk.StringVar(value="—")
+        self.dash_inactive_text = tk.StringVar(value="—")
+        self.dash_absent_text = tk.StringVar(value="—")
+        self.dash_sleep_text = tk.StringVar(
+            value="😴 Ngủ đêm qua: chưa có dữ liệu")
+        self.dash_uptime_text = tk.StringVar(
+            value="⏱️ Giám sát hôm nay: —")
+        self._dash_bars = {}
+        self.btn_weekly_digest = None
         # v11: kiem tra ban moi (1 lan / ngay, luong rieng).
         self._update_checking = False
         self._update_latest = None
@@ -565,6 +603,12 @@ class CameraApp:
         self.root.after_idle(self._fit_video_height)
         self._apply_theme()
         self._update_license_label()
+        # v16: hien ngay so lieu hom nay (tu lan chay truoc) ngay khi
+        # mo app, khong doi toi phut giam sat dau tien.
+        try:
+            self._refresh_dashboard()
+        except Exception:
+            pass
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(30, self._poll_display)
         # v11: kiem tra ban moi 1 lan / ngay, bat dau sau 5 giay
@@ -902,6 +946,43 @@ class CameraApp:
         self._record_switch = ui_kit.make_switch(
             ctrl, "Quay clip video 10 giây khi có cảnh báo", self.record_var)
         self._record_switch.pack(anchor="w", padx=12, pady=(2, 10))
+
+        # v16: the "Hom nay" — buc tranh hang ngay (canh bao + hoat
+        # dong + giac ngu + uptime), cap nhat 1 lan / phut (xem
+        # _refresh_dashboard). So lieu tu ActivityStore nen mo app
+        # len da thay ngay so hom nay (ke ca tu lan chay truoc).
+        dash = self._card(right)
+        dash.pack(fill="x", pady=(0, 10))
+        ui_kit.make_label(dash, text="📊 Hôm nay", kind="section").pack(
+            anchor="w", padx=12, pady=(10, 2))
+        ui_kit.make_label(dash, textvariable=self.dash_alerts_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        # 3 hang tien do: van dong / ngoi yen / vang (ti le trong
+        # thoi gian da giam sat hom nay).
+        for key, label, var in (
+                ("active", "🚶 Vận động", self.dash_active_text),
+                ("inactive", "🛋️ Ngồi yên", self.dash_inactive_text),
+                ("absent", "🚪 Vắng mặt", self.dash_absent_text)):
+            row = ttk.Frame(dash, style="Card.TFrame")
+            row.pack(fill="x", padx=12, pady=1)
+            tk.Label(row, text=label, font=("Segoe UI", 11)).pack(
+                side="left")
+            val = tk.Label(row, textvariable=var,
+                           font=("Segoe UI", 11, "bold"))
+            val.pack(side="right")
+            bar = ui_kit.make_progress(row)
+            bar.pack(side="left", fill="x", expand=True, padx=6)
+            self._dash_bars[key] = bar
+        ui_kit.make_label(dash, textvariable=self.dash_sleep_text,
+                          kind="body").pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(dash, textvariable=self.dash_uptime_text,
+                          kind="muted").pack(anchor="w", padx=12, pady=(2, 4))
+        # v16: gui bao cao tuan ngay lap tuc (7 ngay ket thuc hom nay).
+        self.btn_weekly_digest = ui_kit.make_button(
+            dash, text="📊  Gửi báo cáo tuần", kind="secondary",
+            command=self.send_weekly_digest_now)
+        self.btn_weekly_digest.pack(fill="x", padx=12, pady=(4, 10))
+        self._digest_buttons.append(self.btn_weekly_digest)
 
         # Trang thai — luon hien: Telegram, am thanh, ban dem.
         status_card = self._card(right)
@@ -1756,19 +1837,28 @@ class CameraApp:
             return
         self._send_digest_async(datetime.now().strftime("%Y-%m-%d"))
 
-    def _send_digest_async(self, day):
+    def _send_digest_async(self, day, weekly=False):
         """Xay dung noi dung roi gui o thread rieng (khong dong UI
-        trong luc cho Telegram). Chi gui khi chua co luong gui nao."""
+        trong luc cho Telegram). Chi gui khi chua co luong gui nao.
+        weekly=True: bao cao tuan 7 ngay ket thuc `day` (Chu nhat),
+        can ActivityStore; weekly=False: bao cao ngay nhu cu."""
         if self._digest_sending:
             return
         if telegram_alert is None or digest_mod is None:
             self.log("Không gửi được báo cáo: thiếu module Telegram/digest")
             return
         try:
-            text = digest_mod.build_daily_digest(self.history.load(), day)
+            if weekly:
+                if self.activity is None:
+                    self.log("Không gửi được báo cáo tuần: "
+                             "thiếu module activity.py")
+                    return
+                text = digest_mod.build_weekly_digest(self.activity, day)
+            else:
+                text = digest_mod.build_daily_digest(self.history.load(), day)
         except Exception as e:
-            log.warning("Loi xay dung bao cao ngay: %s", e)
-            self.log("Không xây dựng được báo cáo ngày")
+            log.warning("Loi xay dung bao cao: %s", e)
+            self.log("Không xây dựng được báo cáo")
             return
         self._digest_sending = True
         for btn in self._digest_buttons:
@@ -1783,29 +1873,190 @@ class CameraApp:
                 # kind=None: tin thuong, khong kem nut ack.
                 ok = bool(telegram_alert.send_telegram_message(text, kind=None))
             except Exception as e:
-                log.warning("Loi gui bao cao ngay: %s", e)
-            self.root.after(0, lambda: self._digest_send_done(ok, day))
+                log.warning("Loi gui bao cao: %s", e)
+            self.root.after(
+                0, lambda: self._digest_send_done(ok, day, weekly))
 
         threading.Thread(target=_send, daemon=True).start()
 
-    def _digest_send_done(self, ok, day):
+    def _digest_send_done(self, ok, day, weekly=False):
         """Chay o luong UI sau khi gui xong: mo lai nut, ghi log,
-        chi ghi ngay da gui khi gui thanh cong."""
+        chi ghi ngay da gui khi gui thanh cong. Bao cao tuan ghi
+        last_weekly_digest_date, bao cao ngay ghi last_digest_date."""
         self._digest_sending = False
         for btn in self._digest_buttons:
             try:
                 btn.configure(state="normal")
             except Exception:
                 pass
+        kind_vn = "tuần" if weekly else "ngày"
         if ok:
-            self.config["last_digest_date"] = day
+            if weekly:
+                self.config["last_weekly_digest_date"] = day
+            else:
+                self.config["last_digest_date"] = day
             try:
                 save_config(self.config)
             except Exception as e:
-                log.warning("Loi luu last_digest_date: %s", e)
-            self.log(f"Đã gửi báo cáo ngày {day} qua Telegram")
+                log.warning("Loi luu ngay gui bao cao: %s", e)
+            self.log(f"Đã gửi báo cáo {kind_vn} {day} qua Telegram")
         else:
-            self.log("Gửi báo cáo ngày thất bại (kiểm tra Token / Chat ID và mạng)")
+            self.log(f"Gửi báo cáo {kind_vn} thất bại "
+                     "(kiểm tra Token / Chat ID và mạng)")
+
+    # ---------- v16: bao cao tuan + the "Hom nay" ----------
+    def _maybe_send_weekly_digest(self, now=None):
+        """Gui tu dong vao Chu nhat sau digest_hour, 1 lan / tuan.
+        Goi toi da 1 lan / 60 giay tu _poll_display (chung khoi
+        kiem tra voi bao cao ngay)."""
+        if digest_mod is None or telegram_alert is None:
+            return
+        if self.activity is None:
+            return
+        now = now or datetime.now()
+        if not digest_mod.should_send_weekly_digest(
+                now, self.config.get("last_weekly_digest_date", ""),
+                self.config.get("digest_hour", 21),
+                self.config.get("digest_enabled", True)
+                and self.config.get("weekly_digest_enabled", True)):
+            return
+        self._send_digest_async(now.strftime("%Y-%m-%d"), weekly=True)
+
+    def send_weekly_digest_now(self):
+        """Nut 'Gui bao cao tuan' (the Hom nay): gui bao cao 7 ngay
+        ket thuc hom nay ngay lap tuc (du chua toi Chu nhat 21h)."""
+        if digest_mod is None:
+            messagebox.showerror("Lỗi", "Thiếu module digest.py trong thư mục app.")
+            return
+        if self.activity is None:
+            messagebox.showerror(
+                "Lỗi", "Thiếu module activity.py trong thư mục app.")
+            return
+        if self._digest_sending:
+            return
+        self._send_digest_async(datetime.now().strftime("%Y-%m-%d"),
+                                weekly=True)
+
+    def _activity_camera_name(self):
+        """Ten camera dang chon (de ghi phut hoat dong theo camera).
+        Loi thi tra 'Camera 1', khong bao gio raise."""
+        try:
+            return str(self._selected_camera().get("name") or "Camera 1")
+        except Exception:
+            return "Camera 1"
+
+    @staticmethod
+    def _sample_activity_tracks(track_results):
+        """Mau hoat dong phut nay tu ket qua PersonTracker:
+        (co nguoi khong, so giay khong cu dong lon nhat, co ai dang
+        ngu khong). activity_mod None thi ngu = False (khong crash
+        khi thieu module)."""
+        person_found = False
+        inactive = 0.0
+        sleeping = False
+        for tr in track_results or []:
+            st = tr.get("state") or {}
+            if not st.get("person_found"):
+                continue
+            person_found = True
+            try:
+                inactive = max(inactive,
+                               float(st.get("inactive_seconds") or 0.0))
+            except Exception:
+                pass
+            if activity_mod is not None and activity_mod.is_sleeping(
+                    st, tr.get("box")):
+                sleeping = True
+        return (person_found, inactive, sleeping)
+
+    @staticmethod
+    def _sample_activity_single(state, box):
+        """Mau hoat dong phut nay cho duong fallback 1 DetectorState
+        (thieu tracker.py): cung bo 3 nhu _sample_activity_tracks."""
+        if not isinstance(state, dict):
+            return (False, 0.0, False)
+        person_found = bool(state.get("person_found"))
+        try:
+            inactive = float(state.get("inactive_seconds") or 0.0)
+        except Exception:
+            inactive = 0.0
+        sleeping = bool(
+            activity_mod is not None and person_found
+            and activity_mod.is_sleeping(state, box))
+        return (person_found, inactive, sleeping)
+
+    def _activity_tick(self, now):
+        """v16: ghi 1 phut hoat dong vao ActivityStore khi sang phut
+        moi (wall-clock). Goi tu worker loop moi frame — re, chi ghi
+        khi phut thay doi. Dung mau moi nhat (_activity_sample) de
+        phan loai phut vua qua + cap nhat phien ngu."""
+        if self.activity is None or activity_mod is None:
+            return
+        minute = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
+        if minute == self._activity_minute:
+            return
+        self._activity_minute = minute
+        sample = self._activity_sample or (False, 0.0, False)
+        person_found, inactive_seconds, sleeping = sample
+        state = activity_mod.classify_minute(person_found,
+                                             inactive_seconds)
+        try:
+            self.activity.record_minute(minute[:10],
+                                        self._activity_camera_name(),
+                                        state)
+            self.activity.tick_sleep(datetime.fromtimestamp(now),
+                                     sleeping)
+        except Exception as e:
+            log.warning("Loi ghi hoat dong: %s", e)
+
+    def _sleep_line(self, summary):
+        """Dong giac ngu cho the Hom nay:
+        - co phien ngu ket thuc hom nay: 'Ngủ đêm qua: 22:30 – 06:15 (7h45)'
+        - dang ngu (phien dang mo): 'Đang ngủ từ 22:30'
+        - chua co: 'Ngủ đêm qua: chưa có dữ liệu'."""
+        if summary.get("sleep_start"):
+            return ("😴 Ngủ đêm qua: " + activity_mod.format_sleep(
+                summary["sleep_start"], summary["sleep_end"],
+                summary["sleep_minutes"]))
+        last = self.activity.last_sleep() if self.activity is not None \
+            else None
+        if last is not None and last[3]:
+            return f"😴 Đang ngủ từ {str(last[0])[11:16]}"
+        return "😴 Ngủ đêm qua: chưa có dữ liệu"
+
+    def _refresh_dashboard(self):
+        """v16: cap nhat the 'Hom nay' tu ActivityStore (1 lan /
+        phut, goi tu _poll_display; mo app len cung goi 1 lan de
+        hien ngay so hom nay tu lan chay truoc). Khong co store thi
+        giu nguyen text mac dinh."""
+        if self.activity is None or activity_mod is None:
+            return
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            s = self.activity.day_summary(today)
+            self.dash_alerts_text.set(
+                f"⚠️ Té ngã: {s['falls']}  •  "
+                f"Ra khỏi vùng: {s['zone_exits']}  •  "
+                f"Không cử động: {s['inactivity_alerts']}")
+            total = (s["active_min"] + s["inactive_min"]
+                     + s["absent_min"])
+            for key, var in (("active", self.dash_active_text),
+                             ("inactive", self.dash_inactive_text),
+                             ("absent", self.dash_absent_text)):
+                mins = s[f"{key}_min"]
+                var.set(activity_mod.format_minutes(mins))
+                bar = self._dash_bars.get(key)
+                if bar is not None:
+                    frac = (mins / total) if total > 0 else 0.0
+                    ui_kit.set_progress(bar, frac)
+            self.dash_sleep_text.set(self._sleep_line(s))
+            self.dash_uptime_text.set(
+                "⏱️ Giám sát hôm nay: "
+                + activity_mod.format_minutes(s["uptime_min"])
+                + " (chỉ tính lúc app đang giám sát)")
+            self._dashboard_last_refresh = time.time()
+        except Exception as e:
+            log.warning("Loi cap nhat dashboard: %s", e)
 
     # ---------- v11: kiem tra ban moi (xem updater.py) ----------
     # Chi hien banner dan toi GitHub, KHONG tu tai / tu cai.
@@ -2715,6 +2966,10 @@ class CameraApp:
         self._hide_health_banner()
         self.health_text.set("Sức khỏe hệ thống: ● Bình thường")
         self.running = True
+        # v16: bat dau phien giam sat moi — xoa phut da ghi cu de
+        # phut dau tien cua phien nay duoc ghi dung (khong nham
+        # phut cua phien truoc).
+        self._activity_minute = None
         self._set_start_buttons("disabled")
         self.btn_stop.configure(state="normal")
         self._set_status("Dang giam sat...")
@@ -2724,6 +2979,19 @@ class CameraApp:
 
     def stop(self):
         self.running = False
+        # v16: dong phien ngu dang mo (neu co) o thoi diem dung giam
+        # sat — khong de phien ngu keo dai qua luc app dung (nguoi
+        # co the da day, chi la app khong nhin thay nua). Cap nhat
+        # the Hom nay ngay de so lieu moi nhat hien luon.
+        if self.activity is not None:
+            try:
+                self.activity.tick_sleep(datetime.now(), False)
+            except Exception:
+                pass
+        try:
+            self._refresh_dashboard()
+        except Exception:
+            pass
         self._hide_health_banner()
         self.health_text.set("Sức khỏe hệ thống: ○ Đã dừng")
         # v12: xoa detector (hop cu khong duoc dung lai lan sau).
@@ -2848,7 +3116,8 @@ class CameraApp:
         telegram_alert.send_alert_async(text, photo_path, kind=kind,
                                         track_id=track_id)
 
-    def _trigger_alert(self, kind, text, frame, track_id=None):
+    def _trigger_alert(self, kind, text, frame, track_id=None,
+                       count=True):
         """Gui 1 dot canh bao qua AlertManager; neu gui duoc thi ghi them
         clip video + lich su + gui video qua Telegram (1 lan).
         v10: text duoc gan '[Ten camera] ' truoc (camera 1 mac dinh
@@ -2856,13 +3125,25 @@ class CameraApp:
         v15: track_id (id track cua PersonTracker) de dot canh bao /
         cooldown / ack / leo thang tinh rieng tung nguoi. track_id
         None = canh bao khong gan nguoi (bao test, bao tieng khoc,
-        che do 1 DetectorState cu) — hanh vi giong het v14."""
+        che do 1 DetectorState cu) — hanh vi giong het v14.
+        v16: count=True thi dem su kien vao hoat dong ngay (chi khi
+        dot that su duoc gui — manager da loc trung / cooldown).
+        Bao test goi count=False de khong lam dep so lieu hom nay."""
         if self.manager is None:
             return False
         text = self._alert_prefix() + text
         ok = self.manager.trigger(kind, text, frame, track_id=track_id)
         if not ok:
             return False
+        # v16: dem su kien that vao ActivityStore (fall / zone /
+        # inactive; urgent / cry / health tu bo qua trong store).
+        if count and self.activity is not None:
+            try:
+                self.activity.record_alert(
+                    kind, datetime.now().strftime("%Y-%m-%d"),
+                    self._activity_camera_name())
+            except Exception:
+                pass
         # v4: nho lai de leo thang cho nguoi thu 2 neu khong ai xac nhan.
         # v15: key theo (kind, track_id) de moi nguoi leo thang rieng.
         self._last_alert_text[(kind, track_id)] = text
@@ -2928,7 +3209,9 @@ class CameraApp:
         if frame is None:
             messagebox.showinfo("Test canh bao", "Chua co khung hinh nao tu camera.")
             return
-        ok = self._trigger_alert("fall", "CANH BAO TEST: Phat hien te nga!", frame)
+        # v16: bao test khong dem vao hoat dong ngay.
+        ok = self._trigger_alert("fall", "CANH BAO TEST: Phat hien te nga!",
+                                 frame, count=False)
         if ok:
             self.log("Da gui canh bao test (te nga)")
         else:
@@ -3406,6 +3689,22 @@ class CameraApp:
                     telegram_alert.clear_ack("zone")
                 if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
                     status_list.append("KHONG THAY NGUOI")
+
+            # v16: lay mau hoat dong phut nay (co nguoi / cu dong /
+            # dang ngu) roi ghi 1 phut vao ActivityStore khi sang
+            # phut moi. Mau cap nhat moi frame, tick chi ghi khi
+            # phut wall-clock thay doi — vong lap camera khong cham
+            # lai vi ghi file (1 lan / phut, file JSON nho).
+            try:
+                if self.tracker is not None:
+                    self._activity_sample = \
+                        self._sample_activity_tracks(track_results)
+                elif self.detector is not None:
+                    self._activity_sample = \
+                        self._sample_activity_single(st, box)
+            except Exception:
+                self._activity_sample = None
+            self._activity_tick(now)
 
             annotated = self._annotate(frame, box, zone, status_list,
                                        boxes=draw_boxes)
@@ -3907,12 +4206,15 @@ class CameraApp:
             self._health_check_now()
         except Exception:
             pass
-        # v8: bao cao ngay - kiem tra toi da 1 lan / 60 giay (vong lap
-        # _poll_display chay moi 30 ms, khong kiem tra moi lan).
+        # v8/v16: bao cao ngay + bao cao tuan + cap nhat the Hom nay
+        # — kiem tra toi da 1 lan / 60 giay (vong lap _poll_display
+        # chay moi 30 ms, khong kiem tra moi lan).
         try:
             if time.time() - self._last_digest_check >= 60.0:
                 self._last_digest_check = time.time()
                 self._maybe_send_digest()
+                self._maybe_send_weekly_digest()
+                self._refresh_dashboard()
         except Exception:
             pass
         self.root.after(30, self._poll_display)

@@ -9,7 +9,7 @@
 # Ham thuan tuy -> test duoc headless, khong can Telegram / camera.
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 MAX_DIGEST_CHARS = 800
 
@@ -52,6 +52,15 @@ def _fmt_day_vn(day_str):
     """'2026-12-03' -> '03/12/2026'. Sai dinh dang thi tra nguyen."""
     try:
         return datetime.strptime(day_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+    except Exception:
+        return day_str or ""
+
+
+def _fmt_day_short(day_str):
+    """'2026-12-03' -> '03/12' (gon cho dong 1 ngay trong bao cao
+    tuan). Sai dinh dang thi tra nguyen."""
+    try:
+        return datetime.strptime(day_str, "%Y-%m-%d").strftime("%d/%m")
     except Exception:
         return day_str or ""
 
@@ -174,3 +183,109 @@ def should_send_digest(now, last_digest_date, digest_hour=21,
     if str(last_digest_date or "") == today:
         return False
     return now.hour >= hour
+
+
+# ---------- v16: bao cao tuan ----------
+MAX_WEEKLY_DIGEST_CHARS = 1500
+
+
+def should_send_weekly_digest(now, last_weekly_digest_date,
+                              digest_hour=21, digest_enabled=True):
+    """Co nen gui bao cao tuan bay gio khong (logic thuan tuy).
+    Chi gui vao CHU NHAT, 1 lan / tuan, sau digest_hour.
+    last_weekly_digest_date: ngay Chu nhat da gui gan nhat (luu
+    chinh ngay Chu nhat do — chi gui Chu nhat nen du de chong lap).
+    """
+    if not digest_enabled:
+        return False
+    try:
+        hour = int(digest_hour)
+    except Exception:
+        hour = 21
+    hour = max(0, min(23, hour))
+    if not isinstance(now, datetime):
+        return False
+    if now.weekday() != 6:  # 6 = Chu nhat
+        return False
+    today = now.strftime("%Y-%m-%d")
+    if str(last_weekly_digest_date or "") == today:
+        return False
+    return now.hour >= hour
+
+
+def _fmt_min_short(total_min):
+    """So phut -> '5h20' / '45p' (gon cho dong 1 ngay trong bao cao
+    tuan)."""
+    try:
+        total_min = int(total_min)
+    except Exception:
+        total_min = 0
+    total_min = max(0, total_min)
+    if total_min >= 60:
+        h, m = divmod(total_min, 60)
+        return f"{h}h{m:02d}" if m else f"{h}h"
+    return f"{total_min}p"
+
+
+def build_weekly_digest(activity_store, end_day=None):
+    """Xay dung noi dung bao cao tuan (7 ngay ket thuc end_day,
+    mac dinh hom nay). activity_store: ActivityStore (co
+    week_summary). Tra ve text tieng Viet, toi da ~1500 ky tu.
+    Khong co du lieu hoat dong ca tuan thi bao thang (khong gia
+    vo co so lieu)."""
+    if end_day is None:
+        end_day = date.today()
+    end_str = _day_str(end_day)
+    try:
+        end_date = datetime.strptime(end_str, "%Y-%m-%d").date()
+    except Exception:
+        end_date = date.today()
+        end_str = end_date.isoformat()
+    start_str = (end_date - timedelta(days=6)).strftime("%d/%m")
+    title = (f"📊 Báo cáo tuần {start_str} – "
+             f"{end_date.strftime('%d/%m/%Y')} — Camera AI")
+    if activity_store is None:
+        return (title + "\nChưa có dữ liệu hoạt động tuần này "
+                "(app chưa ghi được phút giám sát nào).")
+    try:
+        days, totals = activity_store.week_summary(end_str)
+    except Exception:
+        return (title + "\nKhông đọc được dữ liệu hoạt động tuần này.")
+    monitored = totals.get("uptime_min", 0)
+    if monitored <= 0 and totals.get("falls", 0) == 0 \
+            and totals.get("zone_exits", 0) == 0 \
+            and totals.get("inactivity_alerts", 0) == 0:
+        return (title + "\nTuần này app chưa giám sát phút nào "
+                "(chưa bấm Bắt đầu giám sát) nên không có số liệu.")
+    lines = [title]
+    lines.append(
+        f"Tổng 7 ngày: Té ngã {totals.get('falls', 0)} • "
+        f"Ra khỏi vùng {totals.get('zone_exits', 0)} • "
+        f"Không cử động {totals.get('inactivity_alerts', 0)}")
+    lines.append(
+        f"🚶 Vận động TB: {_fmt_min_short(totals.get('active_min', 0) // 7)}/ngày"
+        f" • 🛋️ Ngồi yên: {_fmt_min_short(totals.get('inactive_min', 0) // 7)}"
+        f" • 🚪 Vắng: {_fmt_min_short(totals.get('absent_min', 0) // 7)}")
+    if totals.get("sleep_nights", 0):
+        lines.append(
+            f"😴 Ngủ TB: {_fmt_min_short(totals.get('sleep_avg_min', 0))}/đêm "
+            f"({totals.get('sleep_nights', 0)}/7 đêm có dữ liệu)")
+    worst = totals.get("worst_day", "")
+    if worst:
+        ws = dict(days).get(worst, {})
+        lines.append(
+            f"⚠️ Ngày tệ nhất: {_fmt_day_short(worst)} "
+            f"({ws.get('falls', 0)} té ngã, "
+            f"{ws.get('zone_exits', 0)} ra khỏi vùng, "
+            f"{ws.get('inactivity_alerts', 0)} không cử động)")
+    else:
+        lines.append("✅ Cả tuần không có cảnh báo nào. Mọi thứ bình thường.")
+    for day_str, s in days:
+        lines.append(
+            f"• {_fmt_day_short(day_str)}: 🚶{_fmt_min_short(s['active_min'])}"
+            f" 😴{_fmt_min_short(s['sleep_minutes'])}"
+            f" ⚠️{s['falls'] + s['zone_exits'] + s['inactivity_alerts']}")
+    text = "\n".join(lines)
+    if len(text) > MAX_WEEKLY_DIGEST_CHARS:
+        text = text[:MAX_WEEKLY_DIGEST_CHARS - 1] + "…"
+    return text

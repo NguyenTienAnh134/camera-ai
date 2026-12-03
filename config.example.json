@@ -40,6 +40,8 @@
   "detector_backend": "torch",
   "digest_enabled": true,
   "digest_hour": 21,
+  "weekly_digest_enabled": true,
+  "last_weekly_digest_date": "",
   "escalation_minutes": 5.0,
   "fall_time": 3.0,
   "first_run_date": "",
