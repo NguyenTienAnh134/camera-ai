@@ -317,10 +317,12 @@ class TestV13IntegrationMarkers(unittest.TestCase):
         self.assertIn('Source: "..\\assets\\icon.png"', iss)
 
     def test_version_13_everywhere(self):
-        self.assertEqual(version.VERSION, "13.0.0")
-        self.assertEqual(_read("VERSION.txt").strip(), "13.0.0")
+        # So phien ban hien tai phai dong nhat o 3 cho (doi theo
+        # tung vong, khong cung so co dinh o day).
+        self.assertEqual(_read("VERSION.txt").strip(), version.VERSION)
         iss = _read(os.path.join("installer", "CameraAI.iss"))
-        self.assertIn('#define MyAppVersion "13.0.0"', iss)
+        self.assertIn(f'#define MyAppVersion "{version.VERSION}"', iss)
+        self.assertEqual(len(version.VERSION.split(".")), 3)
 
     def test_config_example_has_trial_end_date(self):
         import json
