@@ -56,6 +56,8 @@ KNOWN_KEYS = frozenset({
     "activity_keep_days", "alert_media_keep_days",
     # v21: phien ban dinh dang config (de migrate co chu dich).
     "config_version",
+    # v22: FPS thich ung — bat/tat + 2 nguong FPS.
+    "adaptive_fps", "fps_low_threshold", "fps_high_threshold",
 })
 
 

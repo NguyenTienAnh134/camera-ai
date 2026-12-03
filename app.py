@@ -161,13 +161,21 @@ except Exception:
     ANIMAL_CLASS_IDS = (14, 15, 16)
     is_animal_overlap = None
 
+# v22: kiem tra chat luong camera + goi y dat camera (thuan tuy,
+# khong can Tkinter; camera_quality.py chi can numpy, neu thieu
+# thi cac ham do tra None chu khong crash).
+try:
+    import camera_quality as camera_quality_mod
+except Exception:
+    camera_quality_mod = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
 
 from camera_ai_core import (
-    ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
-    AlertManager, DetectorState, VideoClipRecorder,
+    ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AdaptiveFps,
+    AlertHistory, AlertManager, DetectorState, VideoClipRecorder,
     cleanup_old_alert_media, enhance_dark_frame,
     is_alert_muted, is_night_time, is_quiet_hour,
     is_valid_person_box, normalize_quiet_mute_kinds, parse_quiet_time,
@@ -313,6 +321,15 @@ DEFAULT_CONFIG = {
     "alert_media_keep_days": 30,
     # --- v21: phien ban dinh dang config (xem CONFIG_VERSION o tren) ---
     "config_version": 21,
+    # --- v22: chat luong camera + FPS thich ung ---
+    # adaptive_fps: may yeu tu tang "YOLO moi N frame" khi FPS
+    # thap (< 5) lien tuc 10 giay, giam lai khi FPS hoi phuc
+    # (> 12) lien tuc 30 giay. Khong bao gio giam duoi gia tri
+    # "YOLO moi N frame" da nhap, toi da 6. Tat thi giu nguyen
+    # frame_skip da nhap (hanh vi cu).
+    "adaptive_fps": True,
+    "fps_low_threshold": 5,
+    "fps_high_threshold": 12,
 }
 
 THEMES = {
@@ -524,6 +541,20 @@ def load_config():
         except Exception:
             _v = 30
         cfg[_key] = max(1, min(365, _v))
+    # v22: FPS thich ung — nguong thap 1-30, nguong cao phai lon
+    # hon nguong thap (toi da 60); sai thi ve mac dinh.
+    cfg["adaptive_fps"] = bool(cfg.get("adaptive_fps", True))
+    try:
+        _lo = int(cfg.get("fps_low_threshold", 5))
+    except Exception:
+        _lo = 5
+    cfg["fps_low_threshold"] = max(1, min(30, _lo))
+    try:
+        _hi = int(cfg.get("fps_high_threshold", 12))
+    except Exception:
+        _hi = 12
+    cfg["fps_high_threshold"] = max(
+        cfg["fps_low_threshold"] + 1, min(60, _hi))
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -723,6 +754,21 @@ class CameraApp:
         self.detector_text = tk.StringVar(value="Detector: ○ Chưa chạy")
         self._bench_running = False
         self.btn_bench = None
+        # v22: FPS thich ung + goi y dat camera + kiem tra chat
+        # luong. _adaptive_fps tao moi khi bat dau giam sat (theo
+        # frame_skip cau hinh luc do); _placement_tracker giu
+        # trang thai 1 phien (reset o start()).
+        self._adaptive_fps = None
+        self._effective_frame_skip = int(self.config.get("frame_skip", 3))
+        self._placement_tracker = (
+            camera_quality_mod.PlacementHintTracker()
+            if camera_quality_mod is not None else None)
+        self._placement_hint = None
+        self._placement_hint_displayed = None
+        self._placement_hint_label = None
+        self._last_person_box = None
+        self._quality_running = False
+        self.btn_quality = None
         self._last_health_check = 0.0
         self._health_banner_visible = False
         self._make_health_monitor()
@@ -989,6 +1035,17 @@ class CameraApp:
             kind="primary", command=self.start)
         self.btn_start_big.pack(fill="x", pady=(6, 0))
 
+        # v22: goi y dat camera (chi hien khi nguoi trong hinh
+        # qua xa / qua gan lien tuc 60 giay, 1 lan / phien /
+        # huong — xem _refresh_placement_hint). Tao san nhung
+        # chua pack de khong chiem cho doc khi an; _fit_video_height
+        # cong chieu cao cua no khi dang hien, _fit_banner_wraps
+        # dat lai wraplength theo chieu rong that cua so.
+        self._placement_hint_label = tk.Label(
+            left, text="", font=("Segoe UI", 11), bg=ui_kit.AMBER_BG,
+            fg=ui_kit.AMBER_TEXT, wraplength=700, justify="left",
+            padx=10, pady=8)
+
         status_row = ttk.Frame(left)
         self._status_row = status_row
         status_row.pack(fill="x", pady=6)
@@ -1129,6 +1186,13 @@ class CameraApp:
         ui_kit.make_button(ctrl, text="🎯  Hiệu chỉnh camera", kind="secondary",
                            command=self.open_calibration_wizard).pack(
             fill="x", padx=12, pady=2)
+        # v22: kiem tra chat luong camera (do mo / do sang / co
+        # nguoi) trong 3 giay tren khung hinh truc tiep, chay
+        # luong rieng, khong dung giam sat.
+        self.btn_quality = ui_kit.make_button(
+            ctrl, text="📷  Kiểm tra chất lượng camera", kind="secondary",
+            command=self._run_quality_check)
+        self.btn_quality.pack(fill="x", padx=12, pady=2)
         # v8: nut gui bao cao ngay thu 2 o day (cung lenh voi nut o the
         # Lich su). The Lich su bi co lai tren man hinh 768 px cao
         # (video 480 px + cac the khac vuot chieu cao cua so), nen nut
@@ -1263,6 +1327,22 @@ class CameraApp:
             settings_body,
             text="Không cử động mặc định 300 giây = 5 phút. Bật 'Chế độ test' để test "
                  "nhanh trong 30 giây, tắt đi khi dùng thật. YOLO mỗi 3 frame thì nhẹ CPU.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
+        # v22: FPS thich ung — may yeu tu tang "YOLO moi N frame"
+        # khi FPS thap lien tuc 10 giay, giam lai khi FPS hoi phuc
+        # lien tuc 30 giay (khong bao gio duoi gia tri da nhap,
+        # toi da 6). Tat thi giu nguyen frame_skip da nhap
+        # (hanh vi cu) — may manh khong can bat.
+        self.adaptive_var = tk.BooleanVar(
+            value=bool(self.config.get("adaptive_fps", True)))
+        ui_kit.make_switch(
+            settings_body, "⚡  Tự điều chỉnh YOLO mỗi N frame theo FPS (máy yếu tự giảm tải)",
+            self.adaptive_var).pack(anchor="w", padx=12, pady=2)
+        ui_kit.make_label(
+            settings_body,
+            text="Bật thì máy yếu tự tăng YOLO mỗi N frame khi FPS dưới "
+                 "5, giảm lại khi FPS trên 12. Không bao giờ giảm dưới "
+                 "giá trị 'YOLO mỗi N frame' đã nhập.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
         # v18: luon bat — thu nho xuong khay + khoi dong cung Windows.
         self.tray_var = tk.BooleanVar(value=bool(self.config.get("minimize_to_tray", True)))
@@ -1434,7 +1514,10 @@ class CameraApp:
                     btn_w = 0
             for name, extra in (("health_banner", 20),
                                 ("update_banner", 20),
-                                ("trial_banner_text", btn_w + 20)):
+                                ("trial_banner_text", btn_w + 20),
+                                # v22: goi y dat camera cung khong
+                                # duoc xin rong hon cot trai.
+                                ("placement_hint_label", 20)):
                 label = getattr(self, name, None)
                 if label is None:
                     continue
@@ -1502,6 +1585,15 @@ class CameraApp:
             trial_h = 0
             if getattr(self, "_trial_banner_visible", False):
                 trial_h = self.trial_banner.winfo_reqheight() + 8
+            # v22: goi y dat camera (chi khi dang hien).
+            placement_h = 0
+            _pl = getattr(self, "_placement_hint_label", None)
+            if _pl is not None:
+                try:
+                    if _pl.winfo_ismapped():
+                        placement_h = _pl.winfo_reqheight() + 4
+                except Exception:
+                    placement_h = 0
             # Chieu cao co dinh (khong tinh video + Lich su): thanh
             # chuyen camera (nut 32 px + pady 4) + nut MO CAMERA
             # (pady 6) + trang thai (pady 6+6) + 3 chip (pady 2) +
@@ -1517,6 +1609,7 @@ class CameraApp:
                 banner_h
                 + update_h
                 + trial_h
+                + placement_h
                 + cam_bar_h
                 + self.btn_start_big.winfo_reqheight() + 6
                 + self._status_row.winfo_reqheight() + 12
@@ -2051,6 +2144,8 @@ class CameraApp:
             except Exception:
                 pass
             self.config["test_mode"] = bool(self.test_var.get())
+            # v22: FPS thich ung.
+            self.config["adaptive_fps"] = bool(self.adaptive_var.get())
             self.config["license_key"] = self.entry_license.get().strip()
             # v18: luon bat — luu 2 toggle moi, ap dung khoa Run
             # ngay (chi ghi Registry khi toggle thay doi y muon;
@@ -2208,6 +2303,8 @@ class CameraApp:
             self.autostart_var.set(bool(self.config.get("autostart", False)))
             self.quiet_var.set(bool(
                 self.config.get("quiet_hours_enabled", False)))
+            self.adaptive_var.set(bool(
+                self.config.get("adaptive_fps", True)))
         except Exception:
             pass
         self._update_license_label()
@@ -3944,6 +4041,19 @@ class CameraApp:
         # phut dau tien cua phien nay duoc ghi dung (khong nham
         # phut cua phien truoc).
         self._activity_minute = None
+        # v22: phien giam sat moi — goi y dat camera tinh lai tu
+        # dau (1 lan / phien / huong); FPS thich ung khoi dong
+        # lai theo frame_skip cau hinh hien tai.
+        if self._placement_tracker is not None:
+            self._placement_tracker.reset()
+        self._placement_hint = None
+        self._placement_hint_displayed = None
+        self._effective_frame_skip = max(
+            1, int(self.config.get("frame_skip", 3)))
+        try:
+            self._refresh_placement_hint()
+        except Exception:
+            pass
         self._set_start_buttons("disabled")
         self.btn_stop.configure(state="normal")
         self._set_status("Dang giam sat...")
@@ -4709,6 +4819,22 @@ class CameraApp:
             return
 
         frame_skip = max(1, int(self.config.get("frame_skip", 3)))
+        # v22: FPS thich ung — tao bo theo doi theo frame_skip
+        # cau hinh luc bat dau (neu bat). Tat thi giu nguyen
+        # frame_skip da nhap suot phien (hanh vi cu).
+        self._effective_frame_skip = frame_skip
+        self._adaptive_fps = None
+        if self.config.get("adaptive_fps", True):
+            try:
+                self._adaptive_fps = AdaptiveFps(
+                    base_skip=frame_skip,
+                    low_threshold=float(
+                        self.config.get("fps_low_threshold", 5)),
+                    high_threshold=float(
+                        self.config.get("fps_high_threshold", 12)))
+            except Exception as e:
+                log.warning("Khong bat duoc FPS thich ung: %s", e)
+                self._adaptive_fps = None
         last_box = None
         # v14: hop nguoi frame detect gan nhat (ca danh sach, khong
         # chi hop lon nhat) de tracker cap nhat moi frame, ke ca
@@ -4770,6 +4896,19 @@ class CameraApp:
             last_time = now
             if dt > 0:
                 self.fps = self.fps * 0.8 + (1.0 / dt) * 0.2 if self.fps else 1.0 / dt
+            # v22: FPS thich ung — dua FPS khung hinh vua do vao;
+            # neu frame_skip doi thi log + hien o the Trang thai.
+            if self._adaptive_fps is not None:
+                try:
+                    _new_skip = self._adaptive_fps.update(self.fps, now)
+                    if _new_skip != frame_skip:
+                        log.info("Tu giam tai: frame_skip %s -> %s "
+                                 "(FPS %.1f)", frame_skip, _new_skip,
+                                 self.fps)
+                        frame_skip = _new_skip
+                        self._effective_frame_skip = _new_skip
+                except Exception:
+                    pass
             # v14: ban dem + frame toi thi tang sang truoc khi detect
             # (night_enhance, mac dinh True). CHI tang sang BAN SAO
             # detect_frame — frame goc (hien thi / luu clip / anh
@@ -4924,6 +5063,23 @@ class CameraApp:
                     telegram_alert.clear_ack("zone")
                 if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
                     status_list.append("KHONG THAY NGUOI")
+
+            # v22: goi y dat camera — hop nguoi lon nhat qua xa /
+            # qua gan lien tuc 60 giay thi hien goi y 1 lan /
+            # phien / huong (xem PlacementHintTracker). Chi ghi
+            # vao bien trang thai; _poll_display (luong UI) moi
+            # duoc cham Tk. Hop lon nhat cung luu lai cho nut
+            # "Kiem tra chat luong camera" dung.
+            self._last_person_box = box
+            try:
+                if (self._placement_tracker is not None
+                        and camera_quality_mod is not None):
+                    _guidance = camera_quality_mod.person_size_guidance(
+                        box, 640, 480)
+                    self._placement_hint = \
+                        self._placement_tracker.update(_guidance, now)
+            except Exception:
+                pass
 
             # v16: lay mau hoat dong phut nay (co nguoi / cu dong /
             # dang ngu) roi ghi 1 phut vao ActivityStore khi sang
@@ -5285,6 +5441,110 @@ class CameraApp:
                  f"frame_skip {sugg['frame_skip']}")
         messagebox.showinfo("Đo hiệu năng", text)
 
+    # ---------- v22: goi y dat camera + kiem tra chat luong ----------
+    def _refresh_placement_hint(self):
+        """An/hien goi y dat camera duoi video theo
+        self._placement_hint (worker loop cap nhat). Chi doi pack
+        khi trang thai doi de khong xep lai giao dien lien tuc.
+        Nhan pack truoc status_row (sau nut MO CAMERA)."""
+        hint = getattr(self, "_placement_hint", None)
+        label = getattr(self, "_placement_hint_label", None)
+        if label is None:
+            return
+        if hint == getattr(self, "_placement_hint_displayed", None):
+            return
+        self._placement_hint_displayed = hint
+        if hint == "xa":
+            text = ("⚠️ Người trong hình quá nhỏ — đặt camera gần hơn "
+                    "(cách 2-3m, thấy toàn thân) để bắt té ngã chính xác hơn.")
+        elif hint == "gần":
+            text = ("⚠️ Người trong hình quá lớn — đặt camera xa hơn "
+                    "(cách 2-3m, thấy toàn thân) để bắt té ngã chính xác hơn.")
+        else:
+            try:
+                if label.winfo_ismapped():
+                    label.pack_forget()
+                    self._fit_video_height()
+            except Exception:
+                pass
+            return
+        try:
+            label.configure(text=text)
+            label.pack(fill="x", pady=(0, 4), before=self._status_row)
+            self._fit_video_height()
+        except Exception:
+            pass
+
+    def _run_quality_check(self):
+        """Nut 'Kiem tra chat luong camera': lay mau 3 giay tu khung
+        hinh truc tiep (luong rieng, khong dung giam sat) roi hien
+        bao cao do mo / do sang / co nguoi + loi khuyen."""
+        if camera_quality_mod is None:
+            messagebox.showwarning(
+                "Kiểm tra chất lượng camera",
+                "Không tải được module camera_quality.")
+            return
+        if not self.running or self.last_frame is None:
+            messagebox.showinfo(
+                "Kiểm tra chất lượng camera",
+                "Hãy bấm MỞ CAMERA trước, đợi vài giây cho camera "
+                "chạy rồi bấm kiểm tra lại.")
+            return
+        if self._quality_running:
+            return
+        self._quality_running = True
+        if self.btn_quality is not None:
+            try:
+                self.btn_quality.configure(state="disabled")
+            except Exception:
+                pass
+        self.log("Đang kiểm tra chất lượng camera (3 giây)...")
+        threading.Thread(target=self._quality_check_thread,
+                         daemon=True).start()
+
+    def _quality_check_thread(self):
+        """Luong lay mau: 6 mau cach nhau 0,5 giay (3 giay) tu
+        self.last_frame (worker loop cap nhat moi frame) + hop
+        nguoi lon nhat moi nhat."""
+        result = {"ok": False, "error": None, "report": None}
+        try:
+            frames = []
+            box = None
+            for _ in range(6):
+                f = self.last_frame
+                if f is not None:
+                    frames.append(f)
+                box = getattr(self, "_last_person_box", None)
+                time.sleep(0.5)
+            if not frames:
+                result["error"] = "không lấy được khung hình từ camera"
+            else:
+                result["report"] = camera_quality_mod.assess_frames(
+                    frames, person_box=box)
+                result["ok"] = True
+        except Exception as e:
+            result["error"] = str(e)
+        self.root.after(0, lambda: self._quality_check_done(result))
+
+    def _quality_check_done(self, result):
+        """Hien bao cao (chay tren luong UI chinh)."""
+        self._quality_running = False
+        if self.btn_quality is not None:
+            try:
+                self.btn_quality.configure(state="normal")
+            except Exception:
+                pass
+        if not result.get("ok") or result.get("report") is None:
+            msg = result.get("error") or "không đo được"
+            self.log(f"Kiểm tra chất lượng camera thất bại: {msg}")
+            messagebox.showwarning(
+                "Kiểm tra chất lượng camera",
+                f"Không đo được chất lượng camera.\n{msg}")
+            return
+        rep = result["report"]
+        self.log("Kiểm tra chất lượng camera: " + rep["summary"])
+        messagebox.showinfo("Chất lượng camera", rep["text"])
+
     def _pose_lying(self, frame):
         """Chay MediaPipe Pose tren frame, tra True/False/None.
         Diem vai = trung binh landmark 11+12, hong = 23+24."""
@@ -5395,8 +5655,16 @@ class CameraApp:
                 _, frame, status, is_alert = item
                 self._draw_frame(frame)
                 self._set_status(status, is_alert)
+                # v22: hien frame_skip HIEU LUC (co the da tu tang
+                # len khi may yeu) + danh dau "(tự động)" khi khac
+                # gia tri cau hinh; khong thi hien nhu cu.
+                _eff_skip = getattr(
+                    self, "_effective_frame_skip",
+                    self.config.get("frame_skip", 3))
+                _cfg_skip = self.config.get("frame_skip", 3)
+                _auto = (" (tự động)" if _eff_skip != _cfg_skip else "")
                 self.fps_text.set(f"FPS: {self.fps:.0f}  •  YOLO moi "
-                                  f"{self.config.get('frame_skip', 3)} frame")
+                                  f"{_eff_skip} frame{_auto}")
             elif kind == "status":
                 _, text, is_alert = item
                 self._set_status(text, is_alert)
@@ -5416,6 +5684,12 @@ class CameraApp:
         # v5: cap nhat 3 chip dem nguoc + badge ban dem (ke ca timers_text).
         try:
             self._update_chips()
+        except Exception:
+            pass
+        # v22: an/hien goi y dat camera (chi doi pack khi trang
+        # thai doi — xem _refresh_placement_hint).
+        try:
+            self._refresh_placement_hint()
         except Exception:
             pass
         try:

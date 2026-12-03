@@ -427,6 +427,131 @@ def should_run_detection(frame_index, frame_skip=FRAME_SKIP):
     return frame_index % max(1, int(frame_skip)) == 0
 
 
+# --- v22: FPS thich ung (tu giam tai khi may yeu) ---
+# May yeu (i5-6440HQ) khong theo kip thi vong lap camera cham
+# dan — FPS khung hinh (so frame doc duoc / giay) tut xuong.
+# AdaptiveFps theo doi FPS trung binh cua 30 mau gan nhat:
+# - FPS < nguong thap lien tuc 10 giay -> tang frame_skip 1 nac
+#   (toi da 6) de nhe CPU; FPS hoi phuc thi ha dan ve gia tri
+#   cau hinh (khong bao gio thap hon gia tri da nhap).
+# - FPS o giua 2 nguong thi giu nguyen, reset dong ho dem.
+# Ham thuan tuy de test headless (app dua self.fps vao moi frame).
+ADAPTIVE_FPS_MAX_SKIP = 6
+ADAPTIVE_FPS_LOW_SECONDS = 10.0
+ADAPTIVE_FPS_HIGH_SECONDS = 30.0
+ADAPTIVE_FPS_WINDOW = 30
+
+
+class AdaptiveFps:
+    """Dieu chinh frame_skip theo FPS khung hinh thuc te.
+
+    update(fps, now) -> frame_skip hieu luc (co the doi). fps:
+    so frame doc duoc / giay (app tinh san o vong lap camera).
+    now: timestamp (time.time()). reset() bat dau phien moi."""
+
+    def __init__(self, base_skip=3, max_skip=ADAPTIVE_FPS_MAX_SKIP,
+                 low_threshold=5.0, high_threshold=12.0,
+                 low_seconds=ADAPTIVE_FPS_LOW_SECONDS,
+                 high_seconds=ADAPTIVE_FPS_HIGH_SECONDS,
+                 window=ADAPTIVE_FPS_WINDOW):
+        try:
+            self.base_skip = max(1, int(base_skip))
+        except Exception:
+            self.base_skip = 3
+        try:
+            self.max_skip = max(self.base_skip, int(max_skip))
+        except Exception:
+            self.max_skip = ADAPTIVE_FPS_MAX_SKIP
+        try:
+            self.low_threshold = float(low_threshold)
+        except Exception:
+            self.low_threshold = 5.0
+        try:
+            self.high_threshold = float(high_threshold)
+        except Exception:
+            self.high_threshold = 12.0
+        if self.high_threshold <= self.low_threshold:
+            self.high_threshold = self.low_threshold + 1.0
+        try:
+            self.low_seconds = float(low_seconds)
+        except Exception:
+            self.low_seconds = ADAPTIVE_FPS_LOW_SECONDS
+        try:
+            self.high_seconds = float(high_seconds)
+        except Exception:
+            self.high_seconds = ADAPTIVE_FPS_HIGH_SECONDS
+        try:
+            self._window = max(1, int(window))
+        except Exception:
+            self._window = ADAPTIVE_FPS_WINDOW
+        self._samples = deque(maxlen=self._window)
+        self._skip = self.base_skip
+        self._low_since = None
+        self._high_since = None
+
+    @property
+    def effective_skip(self):
+        """frame_skip hieu luc hien tai."""
+        return self._skip
+
+    @property
+    def average_fps(self):
+        """FPS trung binh cua cac mau trong cua so (None neu chua
+        co mau nao)."""
+        if not self._samples:
+            return None
+        return sum(f for _, f in self._samples) / len(self._samples)
+
+    def update(self, fps, now):
+        """Dua FPS vua do vao; tra ve frame_skip hieu luc."""
+        try:
+            fps = float(fps)
+        except Exception:
+            return self._skip
+        if fps <= 0:
+            return self._skip
+        try:
+            now = float(now)
+        except Exception:
+            return self._skip
+        self._samples.append((now, fps))
+        avg = self.average_fps
+        if avg is None:
+            return self._skip
+        if avg < self.low_threshold:
+            self._high_since = None
+            if self._low_since is None:
+                self._low_since = now
+            elif (now - self._low_since >= self.low_seconds
+                    and self._skip < self.max_skip):
+                self._skip += 1
+                self._low_since = None
+        elif avg > self.high_threshold:
+            self._low_since = None
+            if self._high_since is None:
+                self._high_since = now
+            elif (now - self._high_since >= self.high_seconds
+                    and self._skip > self.base_skip):
+                self._skip -= 1
+                self._high_since = None
+        else:
+            self._low_since = None
+            self._high_since = None
+        return self._skip
+
+    def reset(self, base_skip=None):
+        """Phien moi: xoa mau cu, ve frame_skip cau hinh."""
+        if base_skip is not None:
+            try:
+                self.base_skip = max(1, int(base_skip))
+            except Exception:
+                pass
+        self._samples.clear()
+        self._skip = self.base_skip
+        self._low_since = None
+        self._high_since = None
+
+
 def torso_angle_deg(shoulder, hip):
     """Goc cua duong vai-hong so voi phuong thang dung (do).
     shoulder, hip: (x, y) anh (y tang xuong duoi). 0 = dung thang,

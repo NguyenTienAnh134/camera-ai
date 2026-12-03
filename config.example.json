@@ -1,4 +1,7 @@
 {
+  "adaptive_fps": true,
+  "fps_high_threshold": 12,
+  "fps_low_threshold": 5,
   "alarm_sound": true,
   "activity_keep_days": 30,
   "alert_media_keep_days": 30,
