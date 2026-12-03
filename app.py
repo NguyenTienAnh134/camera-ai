@@ -160,8 +160,9 @@ import ui_kit
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
     AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
-    is_night_time, is_valid_person_box, pose_is_lying,
-    should_enhance_dark, should_run_detection,
+    is_alert_muted, is_night_time, is_quiet_hour,
+    is_valid_person_box, normalize_quiet_mute_kinds, parse_quiet_time,
+    pose_is_lying, should_enhance_dark, should_run_detection,
 )
 
 logging.basicConfig(
@@ -277,6 +278,17 @@ DEFAULT_CONFIG = {
     # la chay (Windows; mac dinh tat).
     "minimize_to_tray": True,
     "autostart": False,
+    # --- v19: gio yen lang (ban dem khong gui Telegram) ---
+    # Mac dinh TAT (giu hanh vi cu). Bat len thi trong khung gio
+    # (mac dinh 22:00-07:00) cac loai trong quiet_mute_kinds
+    # (ra khoi vung / khong cu dong / tieng khoc) KHONG gui
+    # Telegram nua — chi ghi vao Lich su + hoat dong ngay de
+    # sang hom sau xem lai. Te nga / keu cuu / bao KHAN KHONG
+    # BAO GIO bi tat (luat cung o camera_ai_core.py).
+    "quiet_hours_enabled": False,
+    "quiet_start": "22:00",
+    "quiet_end": "07:00",
+    "quiet_mute_kinds": ["zone", "inactive", "cry"],
 }
 
 THEMES = {
@@ -428,6 +440,16 @@ def load_config():
     # v18: luon bat — gia tri nao khong phai bool thi ve mac dinh.
     cfg["minimize_to_tray"] = bool(cfg.get("minimize_to_tray", True))
     cfg["autostart"] = bool(cfg.get("autostart", False))
+    # v19: gio yen lang — gio sai dinh dang thi ve mac dinh
+    # (22:00-07:00); danh sach tat tieng luon loc bo fall/help/
+    # urgent (luat cung, khong tat duoc du config co ghi).
+    cfg["quiet_hours_enabled"] = bool(cfg.get("quiet_hours_enabled", False))
+    for _key, _default in (("quiet_start", "22:00"),
+                           ("quiet_end", "07:00")):
+        _v = str(cfg.get(_key, _default) or _default).strip()
+        cfg[_key] = _v if parse_quiet_time(_v) is not None else _default
+    cfg["quiet_mute_kinds"] = normalize_quiet_mute_kinds(
+        cfg.get("quiet_mute_kinds"))
     # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
     # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
     if cameras_mod is not None:
@@ -656,6 +678,12 @@ class CameraApp:
         self._update_checking = False
         self._update_latest = None
         self._update_banner_visible = False
+        # v19: gio yen lang — lan ghi lich su gan nhat / (kind,
+        # track_id) de canh bao bi tat tieng khong spam Lich su
+        # moi frame (chi ghi 1 lan / 5 phut nhu dot canh bao
+        # that); banner nhac dung thu sap het.
+        self._last_quiet_record = {}
+        self._trial_banner_visible = False
         os.makedirs("alerts", exist_ok=True)
         self._style()
         self.build_ui()
@@ -810,15 +838,32 @@ class CameraApp:
         # da bao loi - de loi khong bi giau trong log).
         self.health_banner = tk.Label(
             left, text="", font=("Segoe UI", 12, "bold"),
-            bg=RED, fg="white", padx=10, pady=8, wraplength=900,
+            bg=RED, fg="white", padx=10, pady=8, wraplength=700,
             justify="left")
         # v11: banner vang bao co ban moi (an mac dinh). Bam vao thi
         # mo trang GitHub tren trinh duyet; app KHONG tu tai / tu cai.
         self.update_banner = tk.Label(
             left, text="", font=("Segoe UI", 12, "bold"),
             bg=ui_kit.AMBER_BG, fg=ui_kit.AMBER_TEXT, padx=10, pady=8,
-            wraplength=900, justify="left", cursor="hand2")
+            wraplength=700, justify="left", cursor="hand2")
         self.update_banner.bind("<Button-1>", lambda e: self._open_update_page())
+        # v19: banner vang nhac dung thu sap het / da het han (an
+        # mac dinh). La Frame (chu + nut) chu khong phai Label don
+        # nhu 2 banner tren — nut "Nhap ma ban quyen" mo muc Ban
+        # quyen va dua con tro vao o nhap ma. wraplength mac dinh
+        # 480 (khong phai 700): _fit_banner_wraps se dat lai theo
+        # chieu rong that cua cua so; 700 lam banner xin ~866 px,
+        # bo cot phai lai va cat nhan vang Dieu khien (smoke v19).
+        self.trial_banner = ttk.Frame(left, style="Card.TFrame")
+        self.trial_banner_text = tk.Label(
+            self.trial_banner, text="", font=("Segoe UI", 12, "bold"),
+            bg=ui_kit.AMBER_BG, fg=ui_kit.AMBER_TEXT, padx=10, pady=8,
+            wraplength=480, justify="left")
+        self.trial_banner_text.pack(side="left", fill="x", expand=True)
+        self.trial_banner_btn = ui_kit.make_button(
+            self.trial_banner, text="Nhập mã bản quyền", kind="confirm",
+            command=self._focus_license_entry, height=36)
+        self.trial_banner_btn.pack(side="right", padx=(4, 8), pady=4)
         # v10: thanh chuyen camera (tren video): 1 nut / camera +
         # nut "＋ Thêm camera". Nut camera dang chon mau xanh.
         # Nut gon (cao 32 px) de tiet kiem cho doc cho video.
@@ -1232,10 +1277,74 @@ class CameraApp:
                  "Thiếu thư viện thì app vẫn chạy, chỉ báo 'Âm thanh: tắt'.",
             kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
 
+        # v19: gio yen lang — ban dem khong gui Telegram cac loai
+        # it khan (ra khoi vung / khong cu dong / tieng khoc), chi
+        # ghi vao Lich su + hoat dong ngay de sang xem lai. Te nga
+        # / keu cuu / bao KHAN luon bao, khong tat duoc.
+        quiet_body = self._collapsible(right, "🌙 Giờ yên lặng")
+        self.quiet_var = tk.BooleanVar(
+            value=bool(self.config.get("quiet_hours_enabled", False)))
+        ui_kit.make_switch(
+            quiet_body, "🌙  Bật giờ yên lặng (không gửi Telegram ban đêm)",
+            self.quiet_var).pack(anchor="w", padx=12, pady=2)
+        self.entry_quiet_start = self._entry_row(
+            quiet_body, "Bắt đầu (HH:MM):",
+            str(self.config.get("quiet_start", "22:00")))
+        self.entry_quiet_end = self._entry_row(
+            quiet_body, "Kết thúc (HH:MM):",
+            str(self.config.get("quiet_end", "07:00")))
+        ui_kit.make_label(
+            quiet_body,
+            text="Trong khung giờ này, cảnh báo 'Ra khỏi vùng', 'Không cử "
+                 "động' và 'Tiếng khóc' chỉ ghi vào Lịch sử + hoạt động "
+                 "ngày, KHÔNG gửi Telegram. Té ngã và kêu cứu luôn báo, "
+                 "không tắt được. Khung qua nửa đêm (22:00-07:00) vẫn "
+                 "tính đúng. Cần lưu cài đặt để có hiệu lực.",
+            kind="muted").pack(anchor="w", padx=12, pady=(2, 10))
+
         self.refresh_history()
         self._update_telegram_label()
 
     # ---------- Video cao vua cua so — v9 ----------
+    def _fit_banner_wraps(self):
+        """v19: 3 banner o cot trai khong duoc xin rong hon cot trai.
+
+        Loi goc: trial_banner_text co wraplength=700 + nut bam ~150 px
+        nen banner xin ~866 px, packer bo cot phai tu 360 xuong 341 px,
+        nhan vang "Chua hieu chinh camera" (wraplength 320) rong hon
+        the (301 px) nen Tk can giua chu -> cat ca 2 ben trai/phai
+        (tai hien o smoke v19). Cung loi nhu pill trang thai o v11.
+        Sua: wraplength tinh theo chieu rong that cua cua so tru cot
+        phai 360 px (cong padding), goi moi lan _fit_video_height
+        chay (sau moi Configure) nen on dinh sau 1 lan dieu chinh.
+        """
+        try:
+            root_w = self.root.winfo_width()
+            if root_w < 800:
+                return  # chua map xong, giu wraplength mac dinh an toan
+            avail = root_w - 400  # cot trai khi cot phai du 360 px
+            btn_w = 0
+            btn = getattr(self, "trial_banner_btn", None)
+            if btn is not None:
+                try:
+                    btn_w = btn.winfo_reqwidth() + 12
+                except Exception:
+                    btn_w = 0
+            for name, extra in (("health_banner", 20),
+                                ("update_banner", 20),
+                                ("trial_banner_text", btn_w + 20)):
+                label = getattr(self, name, None)
+                if label is None:
+                    continue
+                wrap = max(200, int(avail - extra))
+                try:
+                    if int(label.cget("wraplength")) != wrap:
+                        label.configure(wraplength=wrap)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _fit_video_height(self):
         """Chinh chieu cao video theo chieu cao cua so that (v9).
 
@@ -1255,6 +1364,23 @@ class CameraApp:
         Toa do vung an toan la toa do chuan hoa (event.x / canvas_w)
         nen doi chieu cao canvas khong lam lech vung da ve.
         """
+        # v19: chong de quy — ham nay chay qua after_idle va goi
+        # update_idletasks() o dau; khi banner an/hien lien tuc,
+        # su kien Configure don lai, after_idle xep hang,
+        # update_idletasks chay lai ham nay long trong lan chay
+        # truoc -> RecursionError (tai hien o smoke v19: 5 lan).
+        # Co bao ve: lan long tra ve ngay, lan ngoai chay xong thi
+        # Configure moi se xep after_idle moi.
+        if getattr(self, "_fitting_video", False):
+            return
+        self._fitting_video = True
+        try:
+            self._fit_banner_wraps()
+            self._fit_video_height_inner()
+        finally:
+            self._fitting_video = False
+
+    def _fit_video_height_inner(self):
         try:
             left = getattr(self, "_left_frame", None)
             if left is None:
@@ -1270,6 +1396,10 @@ class CameraApp:
             update_h = 0
             if getattr(self, "_update_banner_visible", False):
                 update_h = self.update_banner.winfo_reqheight() + 8
+            # v19: banner vang nhac dung thu cung chiem cho doc.
+            trial_h = 0
+            if getattr(self, "_trial_banner_visible", False):
+                trial_h = self.trial_banner.winfo_reqheight() + 8
             # Chieu cao co dinh (khong tinh video + Lich su): thanh
             # chuyen camera (nut 32 px + pady 4) + nut MO CAMERA
             # (pady 6) + trang thai (pady 6+6) + 3 chip (pady 2) +
@@ -1284,6 +1414,7 @@ class CameraApp:
             fixed = (
                 banner_h
                 + update_h
+                + trial_h
                 + cam_bar_h
                 + self.btn_start_big.winfo_reqheight() + 6
                 + self._status_row.winfo_reqheight() + 12
@@ -1701,6 +1832,11 @@ class CameraApp:
             self.trial_end_text.set(license_mod.trial_end_label(self.config))
         except Exception:
             pass
+        # v19: banner nhac dung thu sap het / da het han.
+        try:
+            self._update_trial_banner()
+        except Exception:
+            pass
 
     def _set_history_filter(self, value):
         """Chip loc lich su doi -> ve lai danh sach (v13)."""
@@ -1806,6 +1942,18 @@ class CameraApp:
             self.config["minimize_to_tray"] = bool(self.tray_var.get())
             _autostart_new = bool(self.autostart_var.get())
             self.config["autostart"] = _autostart_new
+            # v19: gio yen lang — gio sai dinh dang thi giu gia
+            # tri cu (khong chan luu cac cai dat khac).
+            self.config["quiet_hours_enabled"] = bool(self.quiet_var.get())
+            for _entry, _key, _default in (
+                    (self.entry_quiet_start, "quiet_start", "22:00"),
+                    (self.entry_quiet_end, "quiet_end", "07:00")):
+                try:
+                    _v = str(_entry.get()).strip()
+                    if parse_quiet_time(_v) is not None:
+                        self.config[_key] = _v
+                except Exception:
+                    pass
             save_config(self.config)
             self._apply_autostart(_autostart_new)
             self._update_license_label()
@@ -1926,6 +2074,10 @@ class CameraApp:
              self.config.get("audio_help_threshold", 0.5))
         _set(self.entry_clip_seconds,
              self.config.get("audio_clip_seconds", 3))
+        _set(self.entry_quiet_start,
+             self.config.get("quiet_start", "22:00"))
+        _set(self.entry_quiet_end,
+             self.config.get("quiet_end", "07:00"))
         _set(self.entry_token, self.config.get("telegram_token", ""))
         _set(self.entry_chat, self.config.get("telegram_chat_id", ""))
         _set(self.entry_second_chat, self.config.get("second_chat_id", ""))
@@ -1937,6 +2089,8 @@ class CameraApp:
             self.audio_var.set(bool(self.config.get("audio_enabled", False)))
             self.tray_var.set(bool(self.config.get("minimize_to_tray", True)))
             self.autostart_var.set(bool(self.config.get("autostart", False)))
+            self.quiet_var.set(bool(
+                self.config.get("quiet_hours_enabled", False)))
         except Exception:
             pass
         self._update_license_label()
@@ -2240,6 +2394,70 @@ class CameraApp:
                 self._update_banner_visible = True
                 # v9: banner chiem them cho doc -> tinh lai video.
                 self.root.after_idle(self._fit_video_height)
+        except Exception:
+            pass
+
+    def _show_trial_banner(self, text):
+        """v19: hien banner vang nhac dung thu (tren video, nhu
+        banner cap nhat). Goi tu luong UI."""
+        try:
+            self.trial_banner_text.configure(text=text)
+            if not self._trial_banner_visible:
+                self.trial_banner.pack(fill="x", pady=(0, 8),
+                                       before=self._video_card)
+                self._trial_banner_visible = True
+                self.root.after_idle(self._fit_video_height)
+        except Exception:
+            pass
+
+    def _hide_trial_banner(self):
+        """v19: an banner nhac dung thu (da co key / con nhieu ngay)."""
+        try:
+            if self._trial_banner_visible:
+                self.trial_banner.pack_forget()
+                self._trial_banner_visible = False
+                self.root.after_idle(self._fit_video_height)
+        except Exception:
+            pass
+
+    def _update_trial_banner(self):
+        """v19: tinh lai banner nhac dung thu tu license hien tai.
+        - Con <= 3 ngay: 'Dùng thử còn X ngày (hết ngày DD/MM/YYYY)
+          — Nhập mã bản quyền để tiếp tục'.
+        - Da het han: nhac nhap ma de tiep tuc giam sat.
+        - Da co key / con > 3 ngay: an banner.
+        Goi moi khi _update_license_label chay (mo app, luu cai
+        dat, kich hoat ma, khoi phuc sao luu)."""
+        if license_mod is None:
+            return
+        try:
+            st = license_mod.trial_reminder_state(self.config)
+        except Exception:
+            return
+        if not st.get("show"):
+            self._hide_trial_banner()
+            return
+        end = st.get("end_label") or ""
+        if st.get("expired"):
+            text = ("⛔  Đã hết hạn dùng thử"
+                    + (f" (hết ngày {end})" if end else "")
+                    + " — nhập mã bản quyền vào mục Bản quyền rồi bấm "
+                      "'Kích hoạt mã' để tiếp tục giám sát.")
+        else:
+            text = (f"⏰  Dùng thử còn {st.get('days_left')} ngày"
+                    + (f" (hết ngày {end})" if end else "")
+                    + " — nhập mã bản quyền để tiếp tục.")
+        self._show_trial_banner(text)
+
+    def _focus_license_entry(self):
+        """v19: nut tren banner dung thu — mo muc Ban quyen (neu
+        dang thu gon) roi dua con tro vao o nhap ma ban quyen."""
+        try:
+            entry = self._sections.get("Bản quyền")
+            if entry is not None and not entry[2]:
+                self._toggle_section("Bản quyền")
+            self.entry_license.focus_set()
+            self.entry_license.select_range(0, "end")
         except Exception:
             pass
 
@@ -3240,7 +3458,11 @@ class CameraApp:
         text = (f"CANH BAO: Phat hien {name}! "
                 f"(diem YAMNet {score:.2f})")
         if self._trigger_alert(kind, text, frame, voice_path=clip_path):
-            self.log(f"Đã gửi cảnh báo {name} (điểm {score:.2f})")
+            if self._is_quiet_muted(kind):
+                self.log(f"Đã ghi lại {name} (giờ yên lặng, "
+                         "không gửi Telegram)")
+            else:
+                self.log(f"Đã gửi cảnh báo {name} (điểm {score:.2f})")
 
     def _on_cry(self, score):
         """Tuong thich AudioMonitor cu (chi truyen diem, khong co
@@ -3467,6 +3689,23 @@ class CameraApp:
         except Exception as e:
             log.warning("Khong luu duoc anh canh bao %s: %s", path, e)
 
+    def _is_quiet_muted(self, kind, now=None):
+        """v19: True neu loai canh bao nay bi tat tieng luc nay
+        (gio yen lang dang bat + dang trong khung gio + kind nam
+        trong danh sach tat tieng). Te nga / keu cuu / bao KHAN
+        khong bao gio bi tat (luat cung o camera_ai_core.py)."""
+        try:
+            return bool(is_alert_muted(
+                kind, now=now,
+                quiet_enabled=bool(
+                    self.config.get("quiet_hours_enabled", False)),
+                quiet_start=str(
+                    self.config.get("quiet_start", "22:00")),
+                quiet_end=str(self.config.get("quiet_end", "07:00")),
+                quiet_mute_kinds=self.config.get("quiet_mute_kinds")))
+        except Exception:
+            return False
+
     def _telegram_sender(self, text, photo_path, kind, track_id=None):
         if telegram_alert is None:
             return
@@ -3492,6 +3731,32 @@ class CameraApp:
         if self.manager is None:
             return False
         text = self._alert_prefix() + text
+        # v19: gio yen lang — KHONG gui Telegram (khong goi
+        # manager.trigger nen khong tieu cooldown / khong can ack),
+        # nhung VAN ghi vao Lich su + dem vao hoat dong ngay de
+        # sang hom sau xem lai duoc (khong mat dau vet). Chi ghi
+        # 1 lan / 5 phut / (kind, track) de khong spam Lich su moi
+        # frame trong luc tinh trang van tiep tuc. Te nga / keu
+        # cuu / bao KHAN khong bao gio vao nhanh nay.
+        if self._is_quiet_muted(kind):
+            now = time.time()
+            key = (kind, track_id)
+            last = self._last_quiet_record.get(key, 0.0)
+            if now - last < ALERT_COOLDOWN:
+                return False
+            self._last_quiet_record[key] = now
+            if count and self.activity is not None:
+                try:
+                    self.activity.record_alert(
+                        kind, datetime.now().strftime("%Y-%m-%d"),
+                        self._activity_camera_name())
+                except Exception:
+                    pass
+            self.history.append(
+                kind, text + " (giờ yên lặng — chưa gửi Telegram)")
+            self.refresh_history()
+            self.log(f"Da tat tieng canh bao {kind} (gio yen lang): {text}")
+            return True
         ok = self.manager.trigger(kind, text, frame, track_id=track_id)
         if not ok:
             return False

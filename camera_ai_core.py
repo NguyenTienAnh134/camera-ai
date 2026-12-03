@@ -22,6 +22,7 @@ import os
 import threading
 import time
 from collections import deque
+from datetime import datetime
 
 SAFE_ZONE = (0.15, 0.20, 0.85, 0.95)
 FALL_ASPECT = 1.0
@@ -215,6 +216,108 @@ def enhance_dark_frame(frame):
 # trung binh < 60). Frame sang thi khong tang — CLAHE tren frame
 # sang chi them nhieu, khong giup detect. Ham thuan tuy de test.
 DARK_FRAME_MEAN = 60.0
+
+
+# --- v19: gio yen lang (khong gui Telegram ban dem) ---
+# Quy tac AN TOAN (khong bao gio duoc pha): te nga / keu cuu /
+# bao KHAN KHONG BAO GIO bi tat tieng, ke ca trong gio yen lang.
+# Chi cac loai it khan hon (ra khoi vung / khong cu dong / tieng
+# khoc) moi duoc tat tieng, va van ghi lai vao Lich su + hoat
+# dong ngay de sang hom sau xem lai (khong mat dau vet).
+QUIET_NEVER_MUTE = frozenset({"fall", "help", "urgent"})
+QUIET_DEFAULT_MUTE = ("zone", "inactive", "cry")
+# Tat ca loai canh bao AlertManager biet (de loc danh sach tat tieng).
+QUIET_KNOWN_KINDS = frozenset(
+    {"fall", "zone", "inactive", "urgent", "cry", "help"})
+
+
+def parse_quiet_time(value):
+    """'HH:MM' (hoac 'HH') -> (gio, phut); sai dinh dang / None ->
+    None (nguoi goi tu dung gio mac dinh cua minh)."""
+    try:
+        if value is None:
+            return None
+        parts = str(value).strip().split(":")
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return (hour, minute)
+    except Exception:
+        return None
+
+
+def _quiet_minutes(value, default_hour):
+    """'HH:MM' -> so phut tu 0h; sai dinh dang -> gio mac dinh."""
+    parsed = parse_quiet_time(value)
+    if parsed is None:
+        return int(default_hour) * 60
+    return parsed[0] * 60 + parsed[1]
+
+
+def is_quiet_hour(now, quiet_start="22:00", quiet_end="07:00"):
+    """True neu thoi diem hien tai nam trong khung gio yen lang.
+    now: datetime hoac timestamp (time.time()). Xu ly qua nua dem
+    (22:00-07:00) va ca khung trong ngay (09:00-12:00). start ==
+    end -> khong co gio yen lang (False). Gio ket thuc la doc
+    quyen (07:00 thi 07:00 da het yen lang)."""
+    try:
+        if isinstance(now, datetime):
+            minutes = now.hour * 60 + now.minute
+        else:
+            t = time.localtime(now)
+            minutes = t.tm_hour * 60 + t.tm_min
+    except Exception:
+        return False
+    start = _quiet_minutes(quiet_start, 22)
+    end = _quiet_minutes(quiet_end, 7)
+    if start == end:
+        return False
+    if start > end:  # qua nua dem, vd 22:00 -> 07:00
+        return minutes >= start or minutes < end
+    return start <= minutes < end
+
+
+def normalize_quiet_mute_kinds(value):
+    """Chuan hoa danh sach loai bi tat tieng: chi giu loai da biet,
+    LOAI BO fall/help/urgent (khong bao gio tat duoc), bo trung
+    (giu thu tu), sai dinh dang / rong -> mac dinh."""
+    try:
+        raw = list(value) if value is not None else []
+    except Exception:
+        raw = []
+    out = []
+    for kind in raw:
+        try:
+            k = str(kind).strip().lower()
+        except Exception:
+            continue
+        if k in QUIET_KNOWN_KINDS and k not in QUIET_NEVER_MUTE \
+                and k not in out:
+            out.append(k)
+    return out if out else list(QUIET_DEFAULT_MUTE)
+
+
+def is_alert_muted(kind, now=None, quiet_enabled=False,
+                   quiet_start="22:00", quiet_end="07:00",
+                   quiet_mute_kinds=None):
+    """True neu loai canh bao nay bi tat tieng luc nay: gio yen
+    lang dang bat, dang trong khung gio, kind nam trong danh sach
+    tat tieng, va kind KHONG thuoc loai khong bao gio tat
+    (fall/help/urgent). now=None -> thoi diem hien tai."""
+    try:
+        k = str(kind).strip().lower()
+    except Exception:
+        return False
+    if not quiet_enabled:
+        return False
+    if k in QUIET_NEVER_MUTE:
+        return False
+    if k not in normalize_quiet_mute_kinds(quiet_mute_kinds):
+        return False
+    if now is None:
+        now = time.time()
+    return is_quiet_hour(now, quiet_start, quiet_end)
 
 
 def should_enhance_dark(mean_brightness, is_night, night_enhance=True,

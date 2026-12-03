@@ -48,6 +48,10 @@ KNOWN_KEYS = frozenset({
     "detector_backend",
     # v18: luon bat — thu nho xuong khay + khoi dong cung Windows.
     "minimize_to_tray", "autostart",
+    # v19: gio yen lang — chi luu gio + toggle (danh sach tat
+    # tieng la cau hinh nang cao, sua truc tiep trong config.json).
+    "quiet_hours_enabled", "quiet_start", "quiet_end",
+    "quiet_mute_kinds",
 })
 
 

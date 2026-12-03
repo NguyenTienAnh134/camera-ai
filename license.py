@@ -180,3 +180,35 @@ def trial_end_label(config):
         return ""
     return ("Dùng thử đến hết ngày "
             f"{end.day:02d}/{end.month:02d}/{end.year}")
+
+
+# --- v19: nhac nho dung thu sap het (banner mau vang) ---
+# Hien banner khi dung thu con <= 3 ngay (de user kip nhap key),
+# hoac khi da het han (nhac nhap key de tiep tuc giam sat).
+# Da co key hop le -> khong hien gi.
+TRIAL_REMINDER_DAYS = 3
+
+
+def trial_reminder_state(config, today=None):
+    """Trang thai nhac nho dung thu cho banner (ham thuan tuy).
+    Tra ve dict: show (co hien banner khong), expired (da het
+    han chua), days_left, end_label ('DD/MM/YYYY' hoac '').
+    - licensed -> show=False.
+    - trial, days_left > 3 -> show=False (con nhieu ngay, chua
+      can nhac).
+    - trial, days_left <= 3 -> show=True, expired=False.
+    - het han (days_left == 0) -> show=True, expired=True."""
+    st = license_status(config, today=today)
+    end = parse_date(st.get("trial_end_date"))
+    end_label = (f"{end.day:02d}/{end.month:02d}/{end.year}"
+                 if end is not None else "")
+    if st["status"] == "licensed":
+        return {"show": False, "expired": False,
+                "days_left": None, "end_label": end_label}
+    days_left = st.get("days_left") or 0
+    if st["status"] == "expired" or days_left <= 0:
+        return {"show": True, "expired": True,
+                "days_left": 0, "end_label": end_label}
+    return {"show": days_left <= TRIAL_REMINDER_DAYS,
+            "expired": False, "days_left": days_left,
+            "end_label": end_label}

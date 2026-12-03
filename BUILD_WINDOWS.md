@@ -47,7 +47,7 @@ Giải thích các cờ trong spec:
    ```cmd
    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\CameraAI.iss
    ```
-4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-13.0.0.exe`.
+4. File cài đặt ra ở: `installer\Output\CameraAI-Setup-19.0.0.exe`.
 
 **v13 — icon app:** bộ cài đặt đã có icon riêng (`assets/icon.ico`,
 ảnh trái wizard `assets/wizard.bmp`). Script `.iss` tự copy
@@ -67,7 +67,7 @@ Bộ cài đặt sẽ:
 
 ### Bước 3 — Test bộ cài đặt trước khi gửi cho khách
 
-1. Chạy `CameraAI-Setup-11.0.0.exe` trên **một máy Windows khác chưa
+1. Chạy `CameraAI-Setup-19.0.0.exe` trên **một máy Windows khác chưa
    cài Python** (tốt nhất là máy ảo hoặc máy của người nhà).
 2. Mở app từ Start Menu, kiểm tra: giao diện CustomTkinter hiện đúng,
    bấm MỞ CAMERA mở được webcam, vẽ vùng an toàn được, cảnh báo
@@ -131,9 +131,11 @@ lại máy, hoặc app crash:
 - Khác với tùy chọn “Mở Camera AI cùng Windows” lúc cài đặt (tạo
   shortcut trong thư mục Startup): 2 cách độc lập, bật 1 trong 2 là
   đủ, bật cả 2 cũng không sao (app chỉ mở 1 lần).
-- Lưu ý khi gỡ cài đặt: bộ cài đặt KHÔNG tự xóa khóa Run (xem ghi
-  chú trong `installer/CameraAI.iss`) — trước khi gỡ, tắt toggle
-  trong app, hoặc xóa tay giá trị `CameraAI` ở Registry (regedit).
+- Gỡ cài đặt (v19): bộ cài đặt **tự xóa** khóa Run (`[Registry]
+  uninsdeletevalue`) và shortcut trong thư mục Startup, nên không
+  còn sót khóa trỏ đến `.exe` đã xóa như v18. Kiểm tra sau khi gỡ:
+  khóa `Run\CameraAI` không còn trong Registry và không còn
+  shortcut “Camera AI” trong thư mục Startup.
 
 ### Watcher — tự khởi động lại khi app crash
 
@@ -149,11 +151,13 @@ python watcher.py
   khởi động lại. App crash (mã khác 0) → chờ 10 giây rồi khởi động
   lại, tối đa 5 lần, sau đó dừng + ghi log (`watcher.log`).
 - Tùy chọn: `python watcher.py --max-restarts 3 --backoff 30`.
-- Khi dùng bản đã cài đặt: copy `watcher.py` vào thư mục cài đặt
-  (cạnh `CameraAI.exe`), tạo shortcut Desktop trỏ tới
-  `pythonw watcher.py` nếu muốn chạy app qua watcher thay vì chạy
-  `.exe` trực tiếp. Watcher KHÔNG được đóng gói vào bộ cài đặt
-  (chỉ là file script đi kèm repo).
+- Khi dùng bản đã cài đặt (v19): `watcher.py` đã đi kèm bộ cài đặt
+  (nằm trong thư mục cài đặt, cạnh `CameraAI.exe`). Lúc cài đặt có
+  thêm tùy chọn “Tạo shortcut chạy chương trình canh” — tích chọn
+  thì Start Menu có thêm “Camera AI (Giám sát)”, bấm vào là chạy
+  app qua watcher (tự khởi động lại khi sập). Shortcut này chạy
+  `watcher.py` bằng Python trên máy (file association `.py`); máy
+  không có Python thì bỏ chọn, dùng `.exe` trực tiếp như cũ.
 
 ## 2. Trước khi bán — checklist
 

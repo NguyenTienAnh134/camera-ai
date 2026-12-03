@@ -68,6 +68,14 @@
   "night_out_time": 2.0,
   "night_start": 22,
   "out_time": 5.0,
+  "quiet_hours_enabled": false,
+  "quiet_start": "22:00",
+  "quiet_end": "07:00",
+  "quiet_mute_kinds": [
+    "zone",
+    "inactive",
+    "cry"
+  ],
   "record_video": true,
   "safe_zone": [
     0.15,
