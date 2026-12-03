@@ -17,6 +17,12 @@ getUpdates, nhan callback_query, dat co acknowledged cho loai do, va gui
 tin xac nhan. AlertManager / app / main se kiem tra co nay truoc moi lan
 gui, va dung gui loai do cho toi khi tinh trang ket thuc va su kien moi
 bat dau (khi do app goi clear_ack(kind)).
+
+v15: ack theo TUNG NGUOI (track). Khi co > 1 nguoi trong khung hinh,
+nut xac nhan mang theo id track: callback_data = "ack_<kind>_t<id>"
+(vi du "ack_fall_t2"). Bam nut cua Nguoi 2 chi dung canh bao cua
+Nguoi 2; Nguoi 1 van duoc canh bao binh thuong. Chi co 1 nguoi thi
+callback van la "ack_<kind>" nhu cu, hanh vi giong het v14.
 """
 import json
 import os
@@ -25,8 +31,11 @@ import time
 
 import requests
 
-_ACK = {"fall": False, "zone": False, "inactive": False,
-        "urgent": False, "cry": False}
+# v15: co ack theo (kind, track_id) — track_id=None la canh bao
+# khong gan nguoi cu the (1 nguoi / che do cu / bao test / bao KHAN
+# khong theo track). Bam ack cua Nguoi 2 khong dung canh bao cua
+# Nguoi 1 vi khoa (kind, 2) khac khoa (kind, 1).
+_ACK = {}
 _ACK_LOCK = threading.Lock()
 _last_update_id = 0
 _listener_started = False
@@ -98,30 +107,91 @@ def get_second_chat_id():
         return ""
 
 
-def is_acknowledged(kind):
+def _ack_key(kind, track_id=None):
+    """Khoa co ack: (kind, track_id). track_id=None = khong gan
+    nguoi cu the (hanh vi cu)."""
+    try:
+        tid = int(track_id) if track_id is not None else None
+    except Exception:
+        tid = None
+    return (str(kind), tid)
+
+
+def is_acknowledged(kind, track_id=None):
+    """True neu loai canh bao nay (cua nguoi track_id nay) da duoc
+    xac nhan. Ack cua Nguoi 2 khong anh huong Nguoi 1."""
     with _ACK_LOCK:
-        return bool(_ACK.get(kind, False))
+        return bool(_ACK.get(_ack_key(kind, track_id), False))
 
 
-def clear_ack(kind):
+def clear_ack(kind, track_id=None):
+    """Xoa co ack cua (kind, track_id) — su kien moi co the bao
+    lai. Chi xoa dung track do, track khac khong bi anh huong."""
     with _ACK_LOCK:
-        _ACK[kind] = False
+        _ACK.pop(_ack_key(kind, track_id), None)
 
 
-def set_ack(kind):
+def set_ack(kind, track_id=None):
     with _ACK_LOCK:
-        _ACK[kind] = True
+        _ACK[_ack_key(kind, track_id)] = True
 
 
-def _ack_keyboard(kind):
+def clear_track(track_id):
+    """Xoa het co ack cua 1 track (nguoi da roi khoi khung hinh
+    lau / doi camera) de trang thai cu khong lan sang nguoi moi."""
+    if track_id is None:
+        return
+    with _ACK_LOCK:
+        for key in [k for k in _ACK if k[1] == int(track_id)]:
+            _ACK.pop(key, None)
+
+
+def clear_all_tracks():
+    """Xoa het co ack gan track (doi camera / dung giam sat), giu
+    lai co ack khong gan track (track_id=None)."""
+    with _ACK_LOCK:
+        for key in [k for k in _ACK if k[1] is not None]:
+            _ACK.pop(key, None)
+
+
+def _parse_ack_callback(data):
+    """Giai ma callback_data cua nut xac nhan (v15, ham thuan tuy
+    de test): 'ack_fall' -> ('fall', None); 'ack_fall_t2' ->
+    ('fall', 2); 'ack_zone_t12' -> ('zone', 12). Du lieu la thi
+    tra (None, None)."""
+    if not isinstance(data, str) or not data.startswith("ack_"):
+        return None, None
+    rest = data[4:]
+    if not rest:
+        return None, None
+    if "_t" in rest:
+        kind, _, tid = rest.rpartition("_t")
+        try:
+            return kind, int(tid)
+        except ValueError:
+            return None, None
+    return rest, None
+
+
+def _ack_keyboard(kind, track_id=None):
+    """Nut xac nhan. track_id khac None thi callback mang theo id
+    track de chi dung canh bao cua dung nguoi do (v15)."""
+    if track_id is not None:
+        try:
+            cb = f"ack_{kind}_t{int(track_id)}"
+        except Exception:
+            cb = f"ack_{kind}"
+    else:
+        cb = f"ack_{kind}"
     return {"inline_keyboard": [[
-        {"text": "✅ Đã nhận - Dừng cảnh báo", "callback_data": f"ack_{kind}"}
+        {"text": "✅ Đã nhận - Dừng cảnh báo", "callback_data": cb}
     ]]}
 
 
-def send_telegram_message(text, kind=None, chat_id=None):
-    """Gui tin nhan. Neu co kind thi kem nut xac nhan. chat_id=None thi
-    gui cho chat chinh. Tra True/False."""
+def send_telegram_message(text, kind=None, chat_id=None, track_id=None):
+    """Gui tin nhan. Neu co kind thi kem nut xac nhan (v15: nut
+    mang theo track_id neu co, de chi dung canh bao cua nguoi do).
+    chat_id=None thi gui cho chat chinh. Tra True/False."""
     token, default_chat = _load_credentials()
     target = chat_id or default_chat
     if not token or not target:
@@ -131,7 +201,8 @@ def send_telegram_message(text, kind=None, chat_id=None):
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         data = {"chat_id": target, "text": text}
         if kind:
-            data["reply_markup"] = json.dumps(_ack_keyboard(kind))
+            data["reply_markup"] = json.dumps(
+                _ack_keyboard(kind, track_id))
         r = requests.post(url, data=data, timeout=10)
         if r.status_code == 200:
             print("Da gui Telegram:", text)
@@ -143,22 +214,24 @@ def send_telegram_message(text, kind=None, chat_id=None):
         return False
 
 
-def send_to_second_chat(text, photo_path=None, kind=None):
+def send_to_second_chat(text, photo_path=None, kind=None, track_id=None):
     """Gui canh bao cho nguoi thu 2 (second_chat_id, v4 - leo thang /
     bao KHAN). Chua cau hinh second_chat_id thi tra False, khong gui.
-    Ack tu nguoi thu 2 (cung nut ack_<kind> cua cung bot) cung dung
-    canh bao nhu ack tu nguoi thu nhat, vi cung 1 co _ACK."""
+    Ack tu nguoi thu 2 (cung nut ack_<kind>[_t<id>] cua cung bot)
+    cung dung canh bao nhu ack tu nguoi thu nhat, vi cung 1 co _ACK."""
     second = get_second_chat_id()
     if not second:
         return False
-    ok = send_telegram_message(text, kind=kind, chat_id=second)
+    ok = send_telegram_message(text, kind=kind, chat_id=second,
+                               track_id=track_id)
     if photo_path:
         send_telegram_photo(photo_path, caption=text, kind=kind,
-                            chat_id=second)
+                            chat_id=second, track_id=track_id)
     return ok
 
 
-def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None):
+def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None,
+                        track_id=None):
     """Gui anh. Tra True/False."""
     token, default_chat = _load_credentials()
     target = chat_id or default_chat
@@ -170,7 +243,8 @@ def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None):
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
         data = {"chat_id": target, "caption": caption}
         if kind:
-            data["reply_markup"] = json.dumps(_ack_keyboard(kind))
+            data["reply_markup"] = json.dumps(
+                _ack_keyboard(kind, track_id))
         with open(photo_path, "rb") as f:
             r = requests.post(url, data=data, files={"photo": f}, timeout=15)
         if r.status_code == 200:
@@ -183,7 +257,8 @@ def send_telegram_photo(photo_path, caption="", kind=None, chat_id=None):
         return False
 
 
-def send_telegram_video(video_path, caption="", kind=None, chat_id=None):
+def send_telegram_video(video_path, caption="", kind=None, chat_id=None,
+                        track_id=None):
     """Gui video clip .mp4 (v3). Tra True/False. File lon qua (>50 MB)
     thi Bot API se tu choi - clip 10 giay 640x480 thuong chi vai MB."""
     token, default_chat = _load_credentials()
@@ -197,7 +272,8 @@ def send_telegram_video(video_path, caption="", kind=None, chat_id=None):
         data = {"chat_id": target, "caption": caption,
                 "supports_streaming": "true"}
         if kind:
-            data["reply_markup"] = json.dumps(_ack_keyboard(kind))
+            data["reply_markup"] = json.dumps(
+                _ack_keyboard(kind, track_id))
         with open(video_path, "rb") as f:
             r = requests.post(url, data=data, files={"video": f}, timeout=60)
         if r.status_code == 200:
@@ -210,15 +286,20 @@ def send_telegram_video(video_path, caption="", kind=None, chat_id=None):
         return False
 
 
-def send_alert_async(text, photo_path=None, kind="fall", video_path=None):
+def send_alert_async(text, photo_path=None, kind="fall", video_path=None,
+                     track_id=None):
     """Gui tin + anh (+ video neu co) o thread rieng, khong chan camera.
-    Video chi gui 1 lan (khong lap lai 3 lan nhu tin nhan)."""
+    Video chi gui 1 lan (khong lap lai 3 lan nhu tin nhan).
+    v15: track_id de nut ack tren moi tin chi dung canh bao cua
+    dung nguoi do."""
     def _send():
-        send_telegram_message(text, kind=kind)
+        send_telegram_message(text, kind=kind, track_id=track_id)
         if photo_path:
-            send_telegram_photo(photo_path, caption=text, kind=kind)
+            send_telegram_photo(photo_path, caption=text, kind=kind,
+                                track_id=track_id)
         if video_path:
-            send_telegram_video(video_path, caption=text, kind=kind)
+            send_telegram_video(video_path, caption=text, kind=kind,
+                                track_id=track_id)
     threading.Thread(target=_send, daemon=True).start()
 
 
@@ -257,13 +338,18 @@ def _ack_listener():
                 if not cq:
                     continue
                 cb_data = cq.get("data", "")
-                if cb_data.startswith("ack_"):
-                    kind = cb_data[4:]
-                    set_ack(kind)
+                # v15: 'ack_fall_t2' chi dung canh bao cua Nguoi 2;
+                # 'ack_fall' (khong track) dung canh bao khong gan
+                # nguoi cu the nhu cu.
+                kind, track_id = _parse_ack_callback(cb_data)
+                if kind:
+                    set_ack(kind, track_id)
                     _answer_callback(token, cq["id"],
                                      "Đã xác nhận, đã dừng cảnh báo!")
+                    who = (f" (Người {track_id})"
+                           if track_id is not None else "")
                     send_telegram_message(
-                        f"✅ Đã xác nhận đã nhận cảnh báo {kind}. "
+                        f"✅ Đã xác nhận đã nhận cảnh báo {kind}{who}. "
                         "Sẽ dừng gửi cảnh báo này cho tới khi có nguy hiểm mới.")
         except Exception as e:
             print("Loi ack listener:", e)

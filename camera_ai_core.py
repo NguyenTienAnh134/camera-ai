@@ -719,15 +719,26 @@ class AlertManager:
     """Quan ly gui canh bao: 3 lan / dot, cach 10 giay, lap lai sau 5 phut,
     dung khi nguoi nhan da xac nhan (ack).
 
-    sender(text, photo_path, kind): ham gui that (Telegram). Neu None thi chi
-        in ra log, khong gui di dau - dung cho test va khi chua cau hinh Telegram.
-    ack_check(kind) -> bool: tra True neu loai canh bao nay da duoc xac nhan.
+    sender(text, photo_path, kind, track_id=None): ham gui that
+        (Telegram). Neu None thi chi in ra log, khong gui di dau -
+        dung cho test va khi chua cau hinh Telegram. Sender cu chi
+        nhan 3 doi so van chay duoc (goi thu 4 doi so, neu TypeError
+        thi goi lai 3 doi so).
+    ack_check(kind, track_id=None) -> bool: tra True neu loai canh
+        bao nay (cua nguoi nay) da duoc xac nhan. Ham cu chi nhan
+        1 doi so van chay duoc (tuong tu).
     saver(frame, filename): luu anh. Neu None va frame la numpy array thi dung
         cv2.imwrite, neu khong co cv2 thi bo qua viec luu anh.
     beeper(): keu bip. Neu None thi bo qua (tranh loi tren Linux/Mac).
     clock / sleeper: cho phep test gia lap thoi gian ma khong phai cho that.
     async_repeat: True (mac dinh, app that) thi gui lap lai o thread rieng,
         khong chan vong lap camera. False thi gui dong bo, dung cho test.
+
+    v15: trang thai gui / ack / leo thang theo (kind, track_id).
+    Nguoi 2 te nga trong luc Nguoi 1 dang trong 5 phut cooldown
+    van duoc gui dot rieng (3 lan, ack rieng, leo thang rieng).
+    track_id=None la canh bao khong gan nguoi cu the (1 nguoi /
+    che do cu) — hanh vi giong het v14.
     """
 
     def __init__(self, repeat=ALERT_REPEAT, interval=ALERT_INTERVAL,
@@ -746,86 +757,162 @@ class AlertManager:
         self.sleeper = sleeper or time.sleep
         self.async_repeat = async_repeat
         self.alerts_dir = alerts_dir
-        self.last_alert = {"fall": 0.0, "zone": 0.0, "inactive": 0.0,
-                           "urgent": 0.0, "cry": 0.0}
-        self._ack = {"fall": False, "zone": False, "inactive": False,
-                     "urgent": False, "cry": False}
+        # v15: moi trang thai key theo (kind, track_id) de 2 nguoi
+        # khong lan nhau. track_id=None = canh bao khong gan nguoi.
+        self.last_alert = {(k, None): 0.0 for k in
+                           ("fall", "zone", "inactive", "urgent", "cry")}
+        self._ack = {}
         self._lock = threading.Lock()
         os.makedirs(alerts_dir, exist_ok=True)
         # --- v4: leo thang 2 nguoi ---
-        # escalation_sender(text, photo_path, kind): gui cho nguoi thu 2
-        # (second_chat_id). Chi gui 1 lan / su kien, khi het
-        # escalation_minutes ma chua ai xac nhan (ack).
+        # escalation_sender(text, photo_path, kind, track_id=None):
+        # gui cho nguoi thu 2 (second_chat_id). Chi gui 1 lan /
+        # su kien, khi het escalation_minutes ma chua ai xac nhan
+        # (ack).
         self.escalation_sender = escalation_sender
         self.escalation_minutes = escalation_minutes
-        self._alert_started = {}   # kind -> thoi diem bat dau dot canh bao
-        self._escalated = {}       # kind -> da leo thang cho su kien nay chua
+        self._alert_started = {}   # (kind, track_id) -> thoi diem bat dau dot
+        self._escalated = {}       # (kind, track_id) -> da leo thang chua
+
+    @staticmethod
+    def _key(kind, track_id=None):
+        """Khoa trang thai: (kind, track_id). track_id=None = hanh
+        vi cu (1 nguoi / khong gan nguoi)."""
+        try:
+            tid = int(track_id) if track_id is not None else None
+        except Exception:
+            tid = None
+        return (str(kind), tid)
+
+    def clear_track(self, track_id):
+        """Xoa het trang thai canh bao cua 1 track (nguoi da roi
+        khoi khung hinh lau / doi camera) de khong lan sang nguoi
+        moi duoc gan lai id do."""
+        if track_id is None:
+            return
+        with self._lock:
+            for store in (self.last_alert, self._ack,
+                          self._alert_started, self._escalated):
+                for key in [k for k in store if k[1] == int(track_id)]:
+                    store.pop(key, None)
+
+    def clear_all_tracks(self):
+        """Xoa het trang thai gan track (doi camera / dung giam sat),
+        giu lai trang thai khong gan track (track_id=None)."""
+        with self._lock:
+            for store in (self.last_alert, self._ack,
+                          self._alert_started, self._escalated):
+                for key in [k for k in store if k[1] is not None]:
+                    store.pop(key, None)
+
+    # --- goi ham ngoai: tuong thich ham cu chi nhan 3/1 doi so ---
+    def _call_sender(self, text, photo_path, kind, track_id):
+        if self.sender is None:
+            return
+        if track_id is None:
+            self.sender(text, photo_path, kind)
+            return
+        try:
+            self.sender(text, photo_path, kind, track_id)
+        except TypeError:
+            # Sender cu (test / code ngoai) chi nhan 3 doi so.
+            self.sender(text, photo_path, kind)
+
+    def _call_escalation_sender(self, text, photo_path, kind, track_id):
+        if self.escalation_sender is None:
+            return
+        if track_id is None:
+            self.escalation_sender(text, photo_path, kind)
+            return
+        try:
+            self.escalation_sender(text, photo_path, kind, track_id)
+        except TypeError:
+            self.escalation_sender(text, photo_path, kind)
+
+    def _ack_checked(self, kind, track_id):
+        """Hoi ack_check neu co (uu tien Telegram), neu khong thi
+        dung co noi bo. Ham ack_check cu chi nhan 1 doi so van chay."""
+        if self.ack_check is not None:
+            if track_id is None:
+                return bool(self.ack_check(kind))
+            try:
+                return bool(self.ack_check(kind, track_id))
+            except TypeError:
+                return bool(self.ack_check(kind))
+        with self._lock:
+            return bool(self._ack.get(self._key(kind, track_id), False))
 
     # --- ack (dung chung khi khong co telegram_alert) ---
-    def is_acknowledged(self, kind):
-        if self.ack_check is not None:
-            return bool(self.ack_check(kind))
-        with self._lock:
-            return bool(self._ack.get(kind, False))
+    def is_acknowledged(self, kind, track_id=None):
+        return self._ack_checked(kind, track_id)
 
-    def set_ack(self, kind):
+    def set_ack(self, kind, track_id=None):
         with self._lock:
-            self._ack[kind] = True
+            self._ack[self._key(kind, track_id)] = True
 
-    def clear_ack(self, kind):
+    def clear_ack(self, kind, track_id=None):
         with self._lock:
-            self._ack[kind] = False
+            self._ack.pop(self._key(kind, track_id), None)
         # Su kien moi bat dau -> cho phep leo thang lai tu dau.
-        self._escalated[kind] = False
+        self._escalated[self._key(kind, track_id)] = False
 
     # --- v4: leo thang cho nguoi thu 2 ---
-    def escalation_due(self, kind, now=None):
+    def escalation_due(self, kind, now=None, track_id=None):
         """True neu da het escalation_minutes ke tu khi bat dau dot canh
         bao ma chua ai xac nhan va chua leo thang lan nao cho su kien nay.
-        Ham thuan tuy, khong gui gi - dung cho test va UI."""
+        Ham thuan tuy, khong gui gi - dung cho test va UI. v15: tinh
+        rieng tung track (Nguoi 2 leo thang doc lap voi Nguoi 1)."""
         if self.escalation_sender is None:
             return False
-        if self.is_acknowledged(kind):
+        if self.is_acknowledged(kind, track_id):
             return False
-        started = self._alert_started.get(kind)
+        started = self._alert_started.get(self._key(kind, track_id))
         if started is None:
             return False
-        if self._escalated.get(kind):
+        if self._escalated.get(self._key(kind, track_id)):
             return False
         now = self.clock() if now is None else now
         return (now - started) >= self.escalation_minutes * 60.0
 
-    def check_escalation(self, kind, text, photo_path=None):
+    def check_escalation(self, kind, text, photo_path=None, track_id=None):
         """Neu den luc leo thang thi gui cho nguoi thu 2 (1 lan) va
         tra True. Chua den luc / da ack / da leo thang -> False."""
-        if not self.escalation_due(kind):
+        if not self.escalation_due(kind, track_id=track_id):
             return False
-        self._escalated[kind] = True
+        self._escalated[self._key(kind, track_id)] = True
         try:
-            self.escalation_sender(text, photo_path, kind)
+            self._call_escalation_sender(text, photo_path, kind, track_id)
         except Exception:
             pass
         return True
 
     # --- trigger ---
-    def trigger(self, kind, text, frame=None):
+    def trigger(self, kind, text, frame=None, track_id=None):
         """Gui 1 dot canh bao. Tra True neu bat dau gui, False neu bi chan
-        (da xac nhan, hoac chua het 5 phut ke tu dot truoc)."""
+        (da xac nhan, hoac chua het 5 phut ke tu dot truoc).
+        v15: cooldown / ack tinh rieng tung track — Nguoi 2 te nga
+        van duoc gui dot moi du Nguoi 1 dang trong cooldown."""
         now = self.clock()
-        if self.is_acknowledged(kind):
+        key = self._key(kind, track_id)
+        if self.is_acknowledged(kind, track_id):
             return False
-        if now - self.last_alert.get(kind, 0.0) < self.cooldown:
+        if now - self.last_alert.get(key, 0.0) < self.cooldown:
             return False
-        self.last_alert[kind] = now
-        self._alert_started[kind] = now
-        self._escalated[kind] = False
+        self.last_alert[key] = now
+        self._alert_started[key] = now
+        self._escalated[key] = False
 
         photo_path = None
         if frame is not None:
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
             # Them phan tram giay de 2 dot lien tiep khong trung ten file.
             stamp = f"{stamp}_{int((now % 1) * 1000):03d}"
-            photo_path = os.path.join(self.alerts_dir, f"{kind}_{stamp}.jpg")
+            # v15: ten anh them id track de 2 nguoi bao cung luc
+            # khong ghi de len nhau.
+            track_suffix = (f"_t{int(track_id)}"
+                            if track_id is not None else "")
+            photo_path = os.path.join(
+                self.alerts_dir, f"{kind}{track_suffix}_{stamp}.jpg")
             if self.saver is not None:
                 try:
                     self.saver(frame, photo_path)
@@ -839,16 +926,17 @@ class AlertManager:
                     photo_path = None
 
         if self.async_repeat:
-            t = threading.Thread(target=self._repeat, args=(kind, text, photo_path),
+            t = threading.Thread(target=self._repeat,
+                                 args=(kind, text, photo_path, track_id),
                                  daemon=True)
             t.start()
         else:
-            self._repeat(kind, text, photo_path)
+            self._repeat(kind, text, photo_path, track_id)
         return True
 
-    def _repeat(self, kind, text, photo_path):
+    def _repeat(self, kind, text, photo_path, track_id=None):
         for i in range(1, self.repeat + 1):
-            if self.is_acknowledged(kind):
+            if self.is_acknowledged(kind, track_id):
                 break
             if self.beeper is not None:
                 try:
@@ -858,7 +946,7 @@ class AlertManager:
             label = f"{text} (lan {i}/{self.repeat})"
             if self.sender is not None:
                 try:
-                    self.sender(label, photo_path, kind)
+                    self._call_sender(label, photo_path, kind, track_id)
                 except Exception:
                     pass
             if i < self.repeat:

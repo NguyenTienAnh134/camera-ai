@@ -491,6 +491,11 @@ class CameraApp:
         self.night_text = tk.StringVar(value="")
         self._last_alert_text = {}
         self._last_alert_photo = {}
+        # v15: _last_alert_text/_last_alert_photo key theo
+        # (kind, track_id) de leo thang rieng tung nguoi.
+        # v15: tap track id da thay (de xoa trang thai canh bao cua
+        # track da bien mat khoi khung hinh lau).
+        self._seen_track_ids = set()
         self._last_escalation_check = 0.0
         self.status_text = tk.StringVar(value="Chua chay")
         self.fps_text = tk.StringVar(value="FPS: --")
@@ -2787,29 +2792,37 @@ class CameraApp:
         if self._trigger_alert("cry", text, frame):
             self.log(f"Đã gửi cảnh báo tiếng khóc (điểm {score:.2f})")
 
-    def _escalation_sender(self, text, photo_path, kind):
-        """Gui leo thang cho nguoi thu 2 (second_chat_id)."""
+    def _escalation_sender(self, text, photo_path, kind, track_id=None):
+        """Gui leo thang cho nguoi thu 2 (second_chat_id). v15: nut
+        ack tren tin leo thang cung mang track_id de chi dung canh
+        bao cua dung nguoi do."""
         if telegram_alert is None:
             return
         note = f"{text}\n(Lưu ý: đã {self.config.get('escalation_minutes', 5):.0f} phút mà chưa ai xác nhận)"
-        telegram_alert.send_to_second_chat(note, photo_path, kind=kind)
+        telegram_alert.send_to_second_chat(note, photo_path, kind=kind,
+                                           track_id=track_id)
 
     def _check_escalations(self):
         """Kiem tra dinh ky (moi 5 giay): dot canh bao nao het thoi gian
-        leo thang ma chua ai xac nhan thi gui cho nguoi thu 2."""
+        leo thang ma chua ai xac nhan thi gui cho nguoi thu 2.
+        v15: duyet theo (kind, track_id) — Nguoi 2 leo thang doc lap
+        voi Nguoi 1."""
         if self.manager is None:
             return
         now = time.time()
         if now - self._last_escalation_check < 5.0:
             return
         self._last_escalation_check = now
-        for kind in ("fall", "zone", "inactive", "cry"):
-            text = self._last_alert_text.get(kind)
+        for (kind, track_id), text in list(
+                self._last_alert_text.items()):
             if not text:
                 continue
             if self.manager.check_escalation(
-                    kind, text, self._last_alert_photo.get(kind)):
-                self.log(f"Đã leo thang cảnh báo {kind} cho người thứ 2")
+                    kind, text, self._last_alert_photo.get(
+                        (kind, track_id)), track_id=track_id):
+                who = (f" (Người {track_id})"
+                       if track_id is not None else "")
+                self.log(f"Đã leo thang cảnh báo {kind}{who} cho người thứ 2")
 
     def _on_close(self):
         self.stop()
@@ -2829,29 +2842,38 @@ class CameraApp:
         except Exception as e:
             log.warning("Khong luu duoc anh canh bao %s: %s", path, e)
 
-    def _telegram_sender(self, text, photo_path, kind):
+    def _telegram_sender(self, text, photo_path, kind, track_id=None):
         if telegram_alert is None:
             return
-        telegram_alert.send_alert_async(text, photo_path, kind=kind)
+        telegram_alert.send_alert_async(text, photo_path, kind=kind,
+                                        track_id=track_id)
 
-    def _trigger_alert(self, kind, text, frame):
+    def _trigger_alert(self, kind, text, frame, track_id=None):
         """Gui 1 dot canh bao qua AlertManager; neu gui duoc thi ghi them
         clip video + lich su + gui video qua Telegram (1 lan).
         v10: text duoc gan '[Ten camera] ' truoc (camera 1 mac dinh
-        duy nhat thi giu nguyen text cu)."""
+        duy nhat thi giu nguyen text cu).
+        v15: track_id (id track cua PersonTracker) de dot canh bao /
+        cooldown / ack / leo thang tinh rieng tung nguoi. track_id
+        None = canh bao khong gan nguoi (bao test, bao tieng khoc,
+        che do 1 DetectorState cu) — hanh vi giong het v14."""
         if self.manager is None:
             return False
         text = self._alert_prefix() + text
-        ok = self.manager.trigger(kind, text, frame)
+        ok = self.manager.trigger(kind, text, frame, track_id=track_id)
         if not ok:
             return False
         # v4: nho lai de leo thang cho nguoi thu 2 neu khong ai xac nhan.
-        self._last_alert_text[kind] = text
-        self._last_alert_photo[kind] = self._last_photo_path
+        # v15: key theo (kind, track_id) de moi nguoi leo thang rieng.
+        self._last_alert_text[(kind, track_id)] = text
+        self._last_alert_photo[(kind, track_id)] = self._last_photo_path
         video_path = None
         if self.config.get("record_video", True):
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            video_path = os.path.join("alerts", f"{kind}_{stamp}.mp4")
+            track_suffix = (f"_t{int(track_id)}"
+                            if track_id is not None else "")
+            video_path = os.path.join(
+                "alerts", f"{kind}{track_suffix}_{stamp}.mp4")
             if self.recorder.save_clip(video_path):
                 log.info("Da luu clip canh bao: %s", video_path)
             else:
@@ -2862,18 +2884,22 @@ class CameraApp:
         if video_path and telegram_alert is not None:
             threading.Thread(
                 target=telegram_alert.send_telegram_video,
-                args=(video_path, text, kind), daemon=True).start()
+                args=(video_path,), daemon=True,
+                kwargs={"caption": text, "kind": kind,
+                        "track_id": track_id}).start()
         return True
 
     def _trigger_urgent(self, frame, fall_seconds, state_obj=None,
-                        name=""):
+                        name="", track_id=None):
         """v4: bao KHAN khi nam lau sau te (1 lan / su kien). Gui cho
         chat chinh (dot 3 lan nhu canh bao thuong) VA cho nguoi thu 2
         ngay lap tuc (khong doi leo thang 5 phut).
         v14: state_obj = DetectorState cua track dang bao (de danh
         dau urgent tren dung track do); name = "Nguoi 2 " khi co
         > 1 nguoi trong khung hinh. Khong truyen thi dung
-        self.detector nhu cu (tuong thich 1 nguoi)."""
+        self.detector nhu cu (tuong thich 1 nguoi).
+        v15: track_id de dot bao KHAN / ack / leo thang tinh rieng
+        tung nguoi."""
         if self.manager is None:
             return False
         state = state_obj if state_obj is not None else self.detector
@@ -2882,13 +2908,14 @@ class CameraApp:
         text = (f"🚨 KHẨN: {name}Người bị ngã đã nằm yên "
                 f"{int(fall_seconds)} giây mà chưa tự dậy được! "
                 f"Hãy kiểm tra ngay.")
-        ok = self._trigger_alert("urgent", text, frame)
+        ok = self._trigger_alert("urgent", text, frame, track_id=track_id)
         if ok:
             state.mark_urgent_sent()
             if telegram_alert is not None:
                 telegram_alert.send_to_second_chat(
                     text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
-                    self._last_photo_path, kind="urgent")
+                    self._last_photo_path, kind="urgent",
+                    track_id=track_id)
             self.log(f"Đã gửi báo KHẨN (nằm {int(fall_seconds)}s sau té)")
         return ok
 
@@ -3535,18 +3562,20 @@ class CameraApp:
                     status_list.append("TE NGA!" + suffix)
                     self._trigger_alert(
                         "fall", f"CANH BAO: {name}Phat hien te nga!",
-                        frame)
+                        frame, track_id=tid)
                 # v4: nam lau sau te -> bao KHAN (1 lan / su kien)
                 if st.get("urgent_due"):
                     status_list.append("KHAN: NAM LAU SAU TE!" + suffix)
                     self._trigger_urgent(
                         frame, st["fall_seconds"],
-                        state_obj=tr.get("state_obj"), name=name)
+                        state_obj=tr.get("state_obj"), name=name,
+                        track_id=tid)
                 if st.get("inactive"):
                     status_list.append("KHONG CU DONG LAU!" + suffix)
                     self._trigger_alert(
                         "inactive",
-                        f"CANH BAO: {name}Khong cu dong lau!", frame)
+                        f"CANH BAO: {name}Khong cu dong lau!", frame,
+                        track_id=tid)
             # v4.1: roi vung phai bao CA KHI khong thay nguoi nua
             # (nguoi di khoi khung hinh / di ra khoi phong).
             if st.get("outside"):
@@ -3554,35 +3583,50 @@ class CameraApp:
                     status_list.append("ROI VUNG AN TOAN!" + suffix)
                     self._trigger_alert(
                         "zone",
-                        f"CANH BAO: {name}Roi khoi vung an toan!", frame)
+                        f"CANH BAO: {name}Roi khoi vung an toan!", frame,
+                        track_id=tid)
                 else:
                     if "KHONG THAY NGUOI - ROI VUNG!" not in status_list:
                         status_list.append("KHONG THAY NGUOI - ROI VUNG!")
                     self._trigger_alert(
                         "zone",
                         f"CANH BAO: {name}Khong thay nguoi trong vung "
-                        "an toan (co the da roi khoi phong)!", frame)
+                        "an toan (co the da roi khoi phong)!", frame,
+                        track_id=tid)
             if (not st.get("person_found")
                     and st.get("missing_seconds", 0.0) >= 2.0
                     and "KHONG THAY NGUOI" not in status_list):
                 status_list.append("KHONG THAY NGUOI")
-        # Xoa ack: giong ban cu khi chi co 1 nguoi, nhung voi nhieu
-        # nguoi thi chi xoa khi KHONG track nao con trong tinh trang
-        # do (track khac van dang te nga thi khong duoc xoa ack).
-        # fall / inactive: chi xet khi co it nhat 1 track thay nguoi
-        # (nhu ban cu); zone: xet ca khi khong thay nguoi (nhu ban cu).
+        # v15: xoa ack RIENG TUNG TRACK. Track nao het tinh trang
+        # (dung day lai / cu dong lai / ve trong vung) thi xoa ack
+        # cua track do de su kien sau bao lai duoc; track khac van
+        # dang te nga thi ack cua no van giu (truoc v15 xoa chung
+        # toan cuc nen ack cua Nguoi 2 bi xoa theo Nguoi 1).
         if telegram_alert is not None:
-            states = [tr["state"] for tr in track_results]
-            any_valid = any(s.get("person_found") and s.get("valid_box")
-                            for s in states)
-            if any_valid:
-                if not any(s.get("fall_seconds", 0.0) > 0 for s in states):
-                    telegram_alert.clear_ack("fall")
-                if not any(s.get("inactive_seconds", 0.0) >= 1.0
-                           for s in states):
-                    telegram_alert.clear_ack("inactive")
-            if not any(s.get("outside_seconds", 0.0) > 0 for s in states):
-                telegram_alert.clear_ack("zone")
+            for tr in track_results:
+                st = tr["state"]
+                tid = tr["track_id"]
+                if st.get("person_found") and st.get("valid_box"):
+                    if st.get("fall_seconds", 0.0) == 0:
+                        telegram_alert.clear_ack("fall", tid)
+                    if st.get("inactive_seconds", 0.0) < 1.0:
+                        telegram_alert.clear_ack("inactive", tid)
+                if st.get("outside_seconds", 0.0) == 0:
+                    telegram_alert.clear_ack("zone", tid)
+        # v15: track da bien mat khoi ket qua (tracker xoa sau 30
+        # frame mat hop) thi xoa luon trang thai canh bao cu cua
+        # no de id khong bi tai su dung lan sang nguoi moi.
+        current_tids = {tr["track_id"] for tr in track_results}
+        gone = self._seen_track_ids - current_tids
+        if gone:
+            for tid in gone:
+                if self.manager is not None:
+                    self.manager.clear_track(tid)
+                if telegram_alert is not None:
+                    telegram_alert.clear_track(tid)
+            self._seen_track_ids = current_tids
+        else:
+            self._seen_track_ids |= current_tids
 
     def _largest_box_from_list(self, boxes):
         """v12: hop lon nhat trong list (x1, y1, x2, y2, conf) ma

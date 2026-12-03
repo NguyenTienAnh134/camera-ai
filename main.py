@@ -15,6 +15,10 @@
 # v10: nhieu camera — main.py chi giam sat CAMERA DAU TIEN dang bat
 # trong danh sach "cameras" (xem cameras.py); muon doi camera thi
 # dung app.py. Vung an toan lay theo camera do.
+# v15: ngang app.py — PersonTracker (moi nguoi 1 DetectorState),
+# loc thu vat, canh bao rieng tung nguoi (3 lan / 5 phut / ack
+# theo track), tang sang chi tren ban sao detect (khong ghi de
+# frame hien thi / luu clip nhu truoc v14).
 #
 # Cai dat Telegram: copy telegram_config.example.py thanh telegram_config.py
 # va dien TOKEN / CHAT_ID, hoac dien vao config.json (xem config.example.json).
@@ -28,8 +32,22 @@ import cv2
 from camera_ai_core import (
     ALERT_COOLDOWN, ALERT_INTERVAL, ALERT_REPEAT, AlertHistory,
     AlertManager, DetectorState, VideoClipRecorder, enhance_dark_frame,
-    is_night_time, is_valid_person_box, should_run_detection,
+    is_night_time, is_valid_person_box, should_enhance_dark,
+    should_run_detection,
 )
+
+# v15: theo doi nhieu nguoi + loc thu vat (ngang app.py v14).
+# Thieu module thi main.py van chay ban don (1 DetectorState,
+# khong loc thu vat) nhu truoc v14.
+try:
+    import tracker as tracker_mod
+except Exception:
+    tracker_mod = None
+try:
+    from fall_detection import ANIMAL_CLASS_IDS, is_animal_overlap
+except Exception:
+    ANIMAL_CLASS_IDS = (14, 15, 16)
+    is_animal_overlap = None
 
 # v7: watchdog suc khoe he thong (xem system_health.py). Thieu module
 # thi main.py van chay nhu cu, chi khong co canh bao he thong.
@@ -68,6 +86,8 @@ def _load_config():
            # v4.1: che do test (khong cu dong 30s thay vi 300s) +
            # bien mat khoi khung hinh bao lau thi tinh la roi vung.
            "test_mode": False, "missing_zone_time": 10.0,
+           # v14: tang sang ban dem truoc khi detect (mac dinh bat).
+           "night_enhance": True,
            # v7: watchdog (mat camera / Telegram qua 60 giay moi bao).
            "health_enabled": True, "health_camera_down_seconds": 60.0,
            "health_cooldown_minutes": 30.0, "health_ping_hours": 6.0}
@@ -139,8 +159,11 @@ def main():
         telegram_alert.start_ack_listener()
         has_telegram = True
 
-        def sender(text, photo_path, kind):
-            telegram_alert.send_alert_async(text, photo_path, kind=kind)
+        # v15: sender nhan them track_id de nut ack tren tin chi
+        # dung canh bao cua dung nguoi do.
+        def sender(text, photo_path, kind, track_id=None):
+            telegram_alert.send_alert_async(
+                text, photo_path, kind=kind, track_id=track_id)
 
         ack_check = telegram_alert.is_acknowledged
         clear_ack_fn = telegram_alert.clear_ack
@@ -160,13 +183,15 @@ def main():
     manager = AlertManager(
         repeat=ALERT_REPEAT, interval=ALERT_INTERVAL, cooldown=ALERT_COOLDOWN,
         sender=sender, ack_check=ack_check, saver=saver, beeper=beeper,
-        # v4: leo thang cho nguoi thu 2
-        escalation_sender=(lambda t, p, k: telegram_alert.send_to_second_chat(
+        # v4: leo thang cho nguoi thu 2 (v15: mang theo track_id).
+        escalation_sender=(lambda t, p, k, tid=None: telegram_alert.send_to_second_chat(
             f"{t}\n(Lưu ý: đã {cfg.get('escalation_minutes', 5)} phút mà chưa ai xác nhận)",
-            p, kind=k)) if has_telegram else None,
+            p, kind=k, track_id=tid)) if has_telegram else None,
         escalation_minutes=float(cfg.get("escalation_minutes", 5.0)),
     )
-    detector = DetectorState(
+    # v15: moi nguoi 1 DetectorState rieng (PersonTracker) — giong
+    # app.py v14. Thieu tracker.py thi ve DetectorState don nhu cu.
+    _state_kwargs = dict(
         fall_time=float(cfg["fall_time"]),
         out_time=(5.0 if cfg.get("test_mode") else float(cfg["out_time"])),
         inactivity_time=(
@@ -182,6 +207,20 @@ def main():
         # v4.1
         missing_zone_time=float(cfg.get("missing_zone_time", 10.0)),
     )
+
+    def _make_state():
+        return DetectorState(**_state_kwargs)
+
+    tracker = None
+    detector = None
+    if tracker_mod is not None:
+        tracker = tracker_mod.PersonTracker(_make_state)
+        tracker.update_zone(
+            tuple(cam.get("safe_zone", [0.15, 0.20, 0.85, 0.95])),
+            list(cam.get("safe_zone_polygon", [])),
+            list(cam.get("bed_zone", [])))
+    else:
+        detector = _make_state()
     if cfg.get("test_mode"):
         print("Che do test: khong cu dong 30s, ra khoi vung 5s")
     history = AlertHistory()
@@ -236,6 +275,7 @@ def main():
 
     frame_index = 0
     last_box = None
+    last_person_boxes = []  # v15: hop nguoi frame detect gan nhat
     fail_count = 0
     while True:
         ret, frame = cap.read()
@@ -280,130 +320,203 @@ def main():
         zx2 = int(w_frame * zone[2])
         zy2 = int(h_frame * zone[3])
         now = time.time()
-        # v4: ban dem + frame toi thi tang sang truoc khi detect.
+        # v15: ban dem + frame toi thi tang sang truoc khi detect.
+        # CHI tang sang BAN SAO detect_frame — frame goc (hien thi /
+        # luu clip / anh canh bao) giu nguyen mau, khong nhu truoc
+        # v14 ghi de ca frame hien thi (xem app.py v14).
+        detect_frame = frame
         try:
             import numpy as np
-            if is_night_time(now, int(cfg.get("night_start", 22)),
-                             int(cfg.get("night_end", 5))) and float(np.mean(frame)) < 60:
-                frame = enhance_dark_frame(frame)
+            night_now = is_night_time(now, int(cfg.get("night_start", 22)),
+                                      int(cfg.get("night_end", 5)))
+            if should_enhance_dark(float(np.mean(frame)), night_now,
+                                   cfg.get("night_enhance", True)):
+                detect_frame = enhance_dark_frame(frame)
         except Exception:
-            pass
+            detect_frame = frame
 
         if should_run_detection(frame_index, frame_skip):
-            box = None
-            best_area = 0
-            results = model(frame,
+            person_boxes = []
+            animal_boxes = []
+            results = model(detect_frame,
                             imgsz=int(cfg.get("imgsz", 640)),
                             conf=float(cfg.get("conf", 0.25)),
+                            classes=[0] + list(ANIMAL_CLASS_IDS),
                             verbose=False)
             for r in results:
                 for b in r.boxes:
-                    if int(b.cls[0]) == 0:  # person
-                        x1, y1, x2, y2 = map(int, b.xyxy[0])
-                        if not is_valid_person_box(x1, y1, x2, y2):
-                            continue
-                        area = (x2 - x1) * (y2 - y1)
-                        if area > best_area:
-                            best_area = area
-                            box = (x1, y1, x2, y2)
-            last_box = box
+                    cls = int(b.cls[0])
+                    x1, y1, x2, y2 = map(int, b.xyxy[0])
+                    if not is_valid_person_box(x1, y1, x2, y2):
+                        continue
+                    if cls == 0:
+                        person_boxes.append((x1, y1, x2, y2))
+                    elif cls in ANIMAL_CLASS_IDS:
+                        animal_boxes.append((x1, y1, x2, y2))
+            # v15: bo hop nguoi trung lap nhieu voi hop thu vat
+            # (cho/meo nam san bi nhan nham thanh nguoi nam).
+            if animal_boxes and is_animal_overlap is not None:
+                person_boxes = [pb for pb in person_boxes
+                                if not is_animal_overlap(pb, animal_boxes)]
+            last_person_boxes = list(person_boxes)
+            last_box = (max(person_boxes,
+                            key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+                        if person_boxes else None)
         else:
-            box = last_box
+            person_boxes = list(last_person_boxes)
         frame_index += 1
+        box = last_box
 
-        st = detector.update(box, w_frame, h_frame, now)
+        # v15: moi nguoi 1 DetectorState rieng (PersonTracker) —
+        # giong app.py v14. Thieu tracker.py thi ve DetectorState
+        # don nhu cu (track_id=None, hanh vi giong het ban cu).
+        if tracker is not None:
+            track_results = tracker.update(
+                person_boxes, w_frame, h_frame, now)
+        else:
+            st = detector.update(box, w_frame, h_frame, now)
+            track_results = [{"track_id": None, "box": box, "state": st,
+                              "state_obj": detector}]
         status_list = []
 
-        def _after_trigger(kind, text):
+        def _after_trigger(kind, text, track_id=None):
             video_path = None
             if cfg.get("record_video", True):
                 stamp = time.strftime("%Y%m%d_%H%M%S")
-                video_path = os.path.join("alerts", f"{kind}_{stamp}.mp4")
+                track_suffix = (f"_t{int(track_id)}"
+                                if track_id is not None else "")
+                video_path = os.path.join(
+                    "alerts", f"{kind}{track_suffix}_{stamp}.mp4")
                 if not recorder.save_clip(video_path):
                     video_path = None
             history.append(kind, text, photo_path=last_photo.get("path"),
                            video_path=video_path)
             if video_path and has_telegram:
                 import telegram_alert as _ta
-                _ta.send_telegram_video(video_path, caption=text, kind=kind)
+                _ta.send_telegram_video(video_path, caption=text, kind=kind,
+                                        track_id=track_id)
             # v4: nho lai de leo thang cho nguoi thu 2.
-            last_alert_text[kind] = text
-            last_alert_photo[kind] = last_photo.get("path")
+            # v15: key theo (kind, track_id) de leo thang rieng tung nguoi.
+            last_alert_text[(kind, track_id)] = text
+            last_alert_photo[(kind, track_id)] = last_photo.get("path")
 
-        if box is not None and st["valid_box"]:
-            x1, y1, x2, y2 = box
-            if st["lying"]:
-                status_list.append("TE NGA!")
-                if manager.trigger("fall", "CANH BAO: Phat hien te nga!", frame):
-                    _after_trigger("fall", "CANH BAO: Phat hien te nga!")
-            elif st["fall_seconds"] == 0 and clear_ack_fn:
-                clear_ack_fn("fall")
-            # v4: nam lau sau te -> bao KHAN (1 lan / su kien) + nguoi thu 2.
-            if st.get("urgent_due"):
-                status_list.append("KHAN: NAM LAU SAU TE!")
-                urgent_text = (f"🚨 KHẨN: Người bị ngã đã nằm yên "
-                               f"{int(st['fall_seconds'])} giây mà chưa tự dậy được! "
-                               f"Hãy kiểm tra ngay.")
-                if manager.trigger("urgent", urgent_text, frame):
-                    detector.mark_urgent_sent()
-                    _after_trigger("urgent", urgent_text)
-                    if has_telegram:
-                        import telegram_alert as _ta
-                        _ta.send_to_second_chat(
-                            urgent_text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
-                            last_photo.get("path"), kind="urgent")
-            if st["inactive"]:
-                status_list.append("KHONG CU DONG LAU!")
-                if manager.trigger("inactive", "CANH BAO: Khong cu dong lau!", frame):
-                    _after_trigger("inactive", "CANH BAO: Khong cu dong lau!")
-            elif st["inactive_seconds"] < 1.0 and clear_ack_fn:
-                clear_ack_fn("inactive")
+        multi = tracker is not None and tracker.active_count > 1
+        for tr in track_results:
+            st = tr["state"]
+            tid = tr["track_id"]
+            tbox = tr["box"]
+            name = (tracker.person_label(tid)
+                    if tracker is not None else "")
+            suffix = f" (Người {tid})" if multi and tid is not None else ""
+            if tbox is not None and st["valid_box"]:
+                if st["lying"]:
+                    status_list.append("TE NGA!" + suffix)
+                    if manager.trigger(
+                            "fall", f"CANH BAO: {name}Phat hien te nga!",
+                            frame, track_id=tid):
+                        _after_trigger(
+                            "fall", f"CANH BAO: {name}Phat hien te nga!",
+                            tid)
+                elif st["fall_seconds"] == 0 and clear_ack_fn:
+                    clear_ack_fn("fall", tid)
+                # v4: nam lau sau te -> bao KHAN (1 lan / su kien) + nguoi thu 2.
+                if st.get("urgent_due"):
+                    status_list.append("KHAN: NAM LAU SAU TE!" + suffix)
+                    urgent_text = (f"🚨 KHẨN: {name}Người bị ngã đã nằm yên "
+                                   f"{int(st['fall_seconds'])} giây mà chưa tự dậy được! "
+                                   f"Hãy kiểm tra ngay.")
+                    if manager.trigger("urgent", urgent_text, frame,
+                                       track_id=tid):
+                        tr["state_obj"].mark_urgent_sent()
+                        _after_trigger("urgent", urgent_text, tid)
+                        if has_telegram:
+                            import telegram_alert as _ta
+                            _ta.send_to_second_chat(
+                                urgent_text + "\n(Báo KHẨN - nằm lâu sau té ngã)",
+                                last_photo.get("path"), kind="urgent",
+                                track_id=tid)
+                if st["inactive"]:
+                    status_list.append("KHONG CU DONG LAU!" + suffix)
+                    if manager.trigger(
+                            "inactive",
+                            f"CANH BAO: {name}Khong cu dong lau!",
+                            frame, track_id=tid):
+                        _after_trigger(
+                            "inactive",
+                            f"CANH BAO: {name}Khong cu dong lau!", tid)
+                elif st["inactive_seconds"] < 1.0 and clear_ack_fn:
+                    clear_ack_fn("inactive", tid)
 
-        # v4.1: roi vung phai bao CA KHI khong thay nguoi nua (di khoi
-        # khung hinh / di ra khoi phong). Truoc day khoi nay chi chay
-        # khi box is not None nen di khoi khung hinh la mat canh bao.
-        if st["outside"]:
-            if box is not None:
-                status_list.append("ROI VUNG AN TOAN!")
-                if manager.trigger("zone", "CANH BAO: Roi khoi vung an toan!", frame):
-                    _after_trigger("zone", "CANH BAO: Roi khoi vung an toan!")
-            else:
-                status_list.append("KHONG THAY NGUOI - ROI VUNG AN TOAN!")
-                if manager.trigger(
-                        "zone",
-                        "CANH BAO: Khong thay nguoi trong vung an toan "
-                        "(co the da roi khoi phong)!", frame):
-                    _after_trigger(
-                        "zone",
-                        "CANH BAO: Khong thay nguoi trong vung an toan!")
-        elif st["outside_seconds"] == 0 and clear_ack_fn:
-            clear_ack_fn("zone")
-        if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
-            status_list.append("KHONG THAY NGUOI")
+            # v4.1: roi vung phai bao CA KHI khong thay nguoi nua (di khoi
+            # khung hinh / di ra khoi phong). Truoc day khoi nay chi chay
+            # khi box is not None nen di khoi khung hinh la mat canh bao.
+            if st["outside"]:
+                if tbox is not None:
+                    status_list.append("ROI VUNG AN TOAN!" + suffix)
+                    if manager.trigger(
+                            "zone",
+                            f"CANH BAO: {name}Roi khoi vung an toan!",
+                            frame, track_id=tid):
+                        _after_trigger(
+                            "zone",
+                            f"CANH BAO: {name}Roi khoi vung an toan!", tid)
+                else:
+                    status_list.append("KHONG THAY NGUOI - ROI VUNG AN TOAN!")
+                    if manager.trigger(
+                            "zone",
+                            "CANH BAO: Khong thay nguoi trong vung an toan "
+                            "(co the da roi khoi phong)!", frame,
+                            track_id=tid):
+                        _after_trigger(
+                            "zone",
+                            "CANH BAO: Khong thay nguoi trong vung an toan!",
+                            tid)
+            elif st["outside_seconds"] == 0 and clear_ack_fn:
+                clear_ack_fn("zone", tid)
+            if not st.get("person_found") and st.get("missing_seconds", 0.0) >= 2.0:
+                if "KHONG THAY NGUOI" not in status_list:
+                    status_list.append("KHONG THAY NGUOI")
 
         # v4.1: in dong ho dem nguoc moi 5 giay de thay tinh nang dang chay.
+        # v15: lay so lon nhat giua cac track (track gap nhat).
         if now - last_timer_print >= 5.0:
             last_timer_print = now
-            print(f"Khong cu dong: {st['inactive_seconds']:.0f}s / "
-                  f"{detector.inactivity_time:.0f}s  •  Ngoai vung: "
-                  f"{st['outside_seconds']:.0f}s / "
-                  f"{st.get('out_time_effective', detector.out_time):.0f}s"
-                  + (f"  •  KHONG THAY NGUOI {st.get('missing_seconds', 0.0):.0f}s"
-                     if st.get("missing_seconds", 0.0) >= 2.0 else ""))
+            _inact = max((tr["state"].get("inactive_seconds", 0.0)
+                          for tr in track_results), default=0.0)
+            _out = max((tr["state"].get("outside_seconds", 0.0)
+                        for tr in track_results), default=0.0)
+            _out_target = max((tr["state"].get(
+                "out_time_effective", float(cfg["out_time"]))
+                for tr in track_results), default=float(cfg["out_time"]))
+            _miss = max((tr["state"].get("missing_seconds", 0.0)
+                         for tr in track_results), default=0.0)
+            print(f"Khong cu dong: {_inact:.0f}s / "
+                  f"{_state_kwargs['inactivity_time']:.0f}s  •  Ngoai vung: "
+                  f"{_out:.0f}s / {_out_target:.0f}s"
+                  + (f"  •  KHONG THAY NGUOI {_miss:.0f}s"
+                     if _miss >= 2.0 else ""))
 
-        if box is not None and st["valid_box"]:
-            x1, y1, x2, y2 = box
+        for tr in track_results:
+            tbox = tr["box"]
+            if tbox is None or not tr["state"].get("valid_box"):
+                continue
+            x1, y1, x2, y2 = tbox
             color = (0, 0, 255) if status_list else (0, 255, 0)
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
             cv2.circle(frame, (cx, cy), 5, color, -1)
+            if multi and tr["track_id"] is not None:
+                cv2.putText(frame, f"N{tr['track_id']}", (x1, y1 - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-        # v4: kiem tra leo thang moi 5 giay.
+        # v4: kiem tra leo thang moi 5 giay (v15: theo tung track).
         if now - last_escalation_check >= 5.0:
             last_escalation_check = now
-            for _kind, _text in list(last_alert_text.items()):
-                if manager.check_escalation(_kind, _text,
-                                            last_alert_photo.get(_kind)):
+            for (_kind, _tid), _text in list(last_alert_text.items()):
+                if manager.check_escalation(
+                        _kind, _text,
+                        last_alert_photo.get((_kind, _tid)),
+                        track_id=_tid):
                     print(f"Da leo thang canh bao {_kind} cho nguoi thu 2")
 
         # v4: ve vung polygon / giuong thay vi chi chu nhat (theo camera).
