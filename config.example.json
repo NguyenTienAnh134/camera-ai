@@ -6,6 +6,36 @@
   "calibration": {},
   "calibration_done": false,
   "calibration_skipped": false,
+  "cameras": [
+    {
+      "bed_zone": [],
+      "enabled": true,
+      "name": "Phòng khách",
+      "safe_zone": [
+        0.15,
+        0.2,
+        0.85,
+        0.95
+      ],
+      "safe_zone_polygon": [],
+      "source": 0,
+      "type": "usb"
+    },
+    {
+      "bed_zone": [],
+      "enabled": true,
+      "name": "Phòng ngủ",
+      "safe_zone": [
+        0.15,
+        0.2,
+        0.85,
+        0.95
+      ],
+      "safe_zone_polygon": [],
+      "source": "rtsp://admin:matkhau@192.168.1.64:554/stream1",
+      "type": "rtsp"
+    }
+  ],
   "conf": 0.25,
   "digest_enabled": true,
   "digest_hour": 21,

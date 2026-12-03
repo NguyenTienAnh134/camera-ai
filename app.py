@@ -80,6 +80,12 @@ try:
 except Exception:
     digest_mod = None
 
+# v10: nhieu camera USB + RTSP (thuan tuy, khong can Tkinter).
+try:
+    import cameras as cameras_mod
+except Exception:
+    cameras_mod = None
+
 # v5: lop vo giao dien — CustomTkinter neu co, fallback ttk neu khong.
 # app.py khong import customtkinter truc tiep.
 import ui_kit
@@ -161,6 +167,12 @@ DEFAULT_CONFIG = {
     "digest_enabled": True,
     "digest_hour": 21,
     "last_digest_date": "",
+    # --- v10: nhieu camera (USB + RTSP) ---
+    # "cameras": None = chua co danh sach -> chuyen tu cau hinh 1
+    # camera cu (safe_zone... toan cuc thanh camera 1). Moi camera
+    # co ten / loai / nguon / bat-tat / vung an toan / vung giuong
+    # rieng (xem cameras.py). Mac dinh 1 camera USB nhu cu.
+    "cameras": None,
 }
 
 THEMES = {
@@ -270,6 +282,18 @@ def load_config():
     except Exception:
         cfg["digest_hour"] = 21
     cfg["last_digest_date"] = str(cfg.get("last_digest_date") or "")
+    # v10: nhieu camera — chuan hoa danh sach (muc loi thi bo qua,
+    # khong co danh sach thi chuyen tu cau hinh 1 camera cu).
+    if cameras_mod is not None:
+        cfg["cameras"] = cameras_mod.normalize_cameras(
+            cfg.get("cameras"), cfg)
+    else:
+        cfg["cameras"] = [{
+            "name": "Camera 1", "type": "usb", "source": 0,
+            "enabled": True, "safe_zone": list(cfg["safe_zone"]),
+            "safe_zone_polygon": list(cfg.get("safe_zone_polygon", [])),
+            "bed_zone": list(cfg.get("bed_zone", [])),
+        }]
     if license_mod is not None:
         cfg, _changed = license_mod.ensure_first_run(cfg)
     return cfg
@@ -321,12 +345,38 @@ class CameraApp:
         self._last_photo_path = None
         self._drag_start = None
         self._drag_current = None
-        self._zone = tuple(self.config["safe_zone"])
+        # v10: nhieu camera — danh sach tu config (da chuan hoa o
+        # load_config, mac dinh 1 camera USB nhu cu). Moi camera co
+        # trang thai rieng (detector/manager/dong ho) trong
+        # _cam_states; chi camera dang chon moi giam sat truc tiep.
+        self.cameras = list(self.config.get("cameras") or [])
+        if not self.cameras:
+            self.cameras = [cameras_mod.migrate_legacy_config(self.config)
+                            if cameras_mod is not None else {
+                                "name": "Camera 1", "type": "usb",
+                                "source": 0, "enabled": True,
+                                "safe_zone": list(self.config["safe_zone"]),
+                                "safe_zone_polygon": list(
+                                    self.config.get("safe_zone_polygon", [])),
+                                "bed_zone": list(
+                                    self.config.get("bed_zone", [])),
+                            }]
+        self._cam_index = 0
+        self._cam_states = {}
+        self._source = None       # CameraSource cua camera dang chon
+        self._cam_bar = None
+        self._cam_buttons = {}
+        # Vung dang ve = vung cua camera dang chon (khong phai khoa
+        # toan cuc nua — khoa toan cuc chi la ban sao cua camera 1).
+        self._zone = tuple(self._selected_camera().get(
+            "safe_zone", list(DEFAULT_CONFIG["safe_zone"])))
         # v4: che do ve - "rect" (keo chu nhat, mac dinh), "polygon"
         # (bam tung diem), "bed" (keo chu nhat vung giuong).
         self._draw_mode = "rect"
-        self._polygon_points = [tuple(p) for p in self.config.get("safe_zone_polygon", [])]
-        self._bed_zone = self.config.get("bed_zone", [])
+        self._polygon_points = [tuple(p) for p in
+                                self._selected_camera().get(
+                                    "safe_zone_polygon", [])]
+        self._bed_zone = list(self._selected_camera().get("bed_zone", []))
         self._audio_monitor = None
         self.audio_text = tk.StringVar(value="Âm thanh: tắt")
         self.night_text = tk.StringVar(value="")
@@ -508,6 +558,14 @@ class CameraApp:
             left, text="", font=("Segoe UI", 12, "bold"),
             bg=RED, fg="white", padx=10, pady=8, wraplength=900,
             justify="left")
+        # v10: thanh chuyen camera (tren video): 1 nut / camera +
+        # nut "＋ Thêm camera". Nut camera dang chon mau xanh.
+        # Nut gon (cao 32 px) de tiet kiem cho doc cho video.
+        cam_bar = ttk.Frame(left)
+        self._cam_bar = cam_bar
+        cam_bar.pack(fill="x", pady=(0, 4))
+        self._cam_buttons = {}
+        self._rebuild_camera_bar()
         video_card = self._card(left)
         self._video_card = video_card
         video_card.pack(fill="both", expand=True)
@@ -516,9 +574,10 @@ class CameraApp:
         self.canvas = tk.Canvas(video_card, width=640, height=480, bg="black",
                                 highlightthickness=0)
         # v9: canvas chieu cao mac dinh 480, _fit_video_height se ha
-        # xuong khi cua so thap (xem ben duoi) - pady 10 thay cho 12
-        # de tiet kiem 4 px chieu doc cho the Lich su.
-        self.canvas.pack(fill="both", expand=True, padx=12, pady=10)
+        # xuong khi cua so thap (xem ben duoi) - pady 6 thay cho 10
+        # (v10: tiet kiem 8 px chieu doc cho video khi them thanh
+        # chuyen camera).
+        self.canvas.pack(fill="both", expand=True, padx=12, pady=6)
         self.canvas.create_text(320, 240,
                                 text="Camera chưa chạy\nBấm Bắt đầu giám sát để mở camera",
                                 fill="white", font=("Segoe UI", 13), justify="center")
@@ -533,11 +592,11 @@ class CameraApp:
         self.btn_start_big = ui_kit.make_button(
             left, text="▶  MỞ CAMERA — Bắt đầu giám sát",
             kind="primary", command=self.start)
-        self.btn_start_big.pack(fill="x", pady=(8, 0))
+        self.btn_start_big.pack(fill="x", pady=(6, 0))
 
         status_row = ttk.Frame(left)
         self._status_row = status_row
-        status_row.pack(fill="x", pady=8)
+        status_row.pack(fill="x", pady=6)
         self.status_pill = tk.Label(status_row,
                                     textvariable=self.status_text,
                                     font=("Segoe UI", 14, "bold"), padx=14, pady=10)
@@ -556,7 +615,7 @@ class CameraApp:
         # khong cu dong), moi chip co thanh tien do mong 4 px.
         chips_row = ttk.Frame(left)
         self._chips_row = chips_row
-        chips_row.pack(fill="x", pady=(0, 4))
+        chips_row.pack(fill="x", pady=(0, 2))
         self._chips = {}
         for key, label in (("fall", "Té ngã"),
                            ("outside", "Ra khỏi vùng"),
@@ -574,26 +633,26 @@ class CameraApp:
         # Bam doi vao 1 dong de mo anh/clip cua canh bao do.
         hist = self._card(left)
         self._hist_card = hist
-        hist.pack(fill="x", pady=(6, 0))
+        hist.pack(fill="x", pady=(4, 0))
         ui_kit.make_label(hist, text="Lịch sử cảnh báo", kind="section").pack(
-            anchor="w", padx=12, pady=(10, 2))
+            anchor="w", padx=12, pady=(6, 2))
         self.history_list = tk.Listbox(hist, height=6, font=("Segoe UI", 11),
                                        relief="flat", borderwidth=1)
-        self.history_list.pack(fill="x", padx=12, pady=6)
+        self.history_list.pack(fill="x", padx=12, pady=4)
         self.history_list.bind("<Double-Button-1>", self._open_history_entry)
         hist_row = ttk.Frame(hist, style="Card.TFrame")
-        hist_row.pack(fill="x", padx=12, pady=(0, 10))
+        hist_row.pack(fill="x", padx=12, pady=(0, 6))
         ui_kit.make_button(hist_row, text="Làm mới", kind="secondary",
-                           command=self.refresh_history).pack(
+                           command=self.refresh_history, height=36).pack(
             side="left", fill="x", expand=True, padx=(0, 2))
         ui_kit.make_button(hist_row, text="Mở thư mục alerts", kind="secondary",
-                           command=self.open_alerts_folder).pack(
+                           command=self.open_alerts_folder, height=36).pack(
             side="left", fill="x", expand=True, padx=2)
         # v8: gui bao cao ngay hom nay ngay lap tuc (1 tin duy nhat,
         # khong dung co che 3 lan / ack cua canh bao te nga).
         self.btn_digest = ui_kit.make_button(
             hist_row, text="📊  Gửi báo cáo hôm nay", kind="secondary",
-            command=self.send_digest_now)
+            command=self.send_digest_now, height=36)
         self.btn_digest.pack(side="left", fill="x", expand=True, padx=(2, 0))
         self._digest_buttons.append(self.btn_digest)
 
@@ -602,7 +661,7 @@ class CameraApp:
         self._btn_log = ui_kit.make_button(
             left, text="📋  Xem nhật ký", kind="secondary",
             command=self._open_log_window)
-        self._btn_log.pack(fill="x", pady=(6, 0))
+        self._btn_log.pack(fill="x", pady=(4, 0))
 
         # ----- Cot phai 360 px, cuon doc -----
         # v7.1: KHONG goi pack_propagate(False) o day. CTkScrollableFrame
@@ -802,17 +861,24 @@ class CameraApp:
             banner_h = 0
             if self._health_banner_visible:
                 banner_h = self.health_banner.winfo_reqheight() + 8
-            # Chieu cao co dinh (khong tinh video + Lich su): nut MO
-            # CAMERA + trang thai + 3 chip + nut Nhat ky + cac pady
-            # + 20 px pady cua Canvas trong the video.
+            # Chieu cao co dinh (khong tinh video + Lich su): thanh
+            # chuyen camera (nut 32 px + pady 4) + nut MO CAMERA
+            # (pady 6) + trang thai (pady 6+6) + 3 chip (pady 2) +
+            # nut Nhat ky (pady 4) + the Lich su (pady 4) + Canvas
+            # trong the video (pady 6+6). So phai khop voi pady that
+            # o build_ui, khong thi video tinh sai chieu cao.
+            cam_bar_h = 0
+            if getattr(self, "_cam_bar", None) is not None:
+                cam_bar_h = self._cam_bar.winfo_reqheight() + 4
             fixed = (
                 banner_h
-                + self.btn_start_big.winfo_reqheight() + 8
-                + self._status_row.winfo_reqheight() + 16
-                + self._chips_row.winfo_reqheight() + 4
-                + self._btn_log.winfo_reqheight() + 6
-                + 6  # pady tren cua the Lich su
-                + 20)  # pady cua Canvas trong the video
+                + cam_bar_h
+                + self.btn_start_big.winfo_reqheight() + 6
+                + self._status_row.winfo_reqheight() + 12
+                + self._chips_row.winfo_reqheight() + 2
+                + self._btn_log.winfo_reqheight() + 4
+                + 4  # pady tren cua the Lich su
+                + 12)  # pady cua Canvas trong the video
             budget = left_h - fixed  # danh cho video + the Lich su
             chrome = (self._hist_card.winfo_reqheight()
                       - self.history_list.winfo_reqheight())
@@ -1023,12 +1089,12 @@ class CameraApp:
         self.log(f"Chế độ vẽ: {names.get(mode, mode)}")
 
     def _finish_polygon(self):
-        """Luu polygon da bam (can >= 3 diem) vao config."""
+        """Luu polygon da bam (can >= 3 diem) vao camera dang chon."""
         if len(self._polygon_points) < 3:
             messagebox.showinfo("Polygon",
                                 "Cần bấm ít nhất 3 điểm trên video rồi mới bấm Xong polygon.")
             return
-        self.config["safe_zone_polygon"] = [list(p) for p in self._polygon_points]
+        self._save_zone_to_camera()
         try:
             save_config(self.config)
         except Exception:
@@ -1038,7 +1104,7 @@ class CameraApp:
 
     def _clear_polygon(self):
         self._polygon_points = []
-        self.config["safe_zone_polygon"] = []
+        self._save_zone_to_camera()
         try:
             save_config(self.config)
         except Exception:
@@ -1048,7 +1114,7 @@ class CameraApp:
 
     def _clear_bed_zone(self):
         self._bed_zone = []
-        self.config["bed_zone"] = []
+        self._save_zone_to_camera()
         try:
             save_config(self.config)
         except Exception:
@@ -1058,7 +1124,7 @@ class CameraApp:
 
     def _reset_zone(self):
         self._zone = tuple(DEFAULT_CONFIG["safe_zone"])
-        self.config["safe_zone"] = list(self._zone)
+        self._save_zone_to_camera()
         self.zone_text.set(self._zone_label())
         try:
             save_config(self.config)
@@ -1106,7 +1172,7 @@ class CameraApp:
         if self._draw_mode == "bed":
             # v4: vung giuong - nam trong nay thi khong bao te nga.
             self._bed_zone = list(new_zone)
-            self.config["bed_zone"] = list(new_zone)
+            self._save_zone_to_camera()
             self.zone_text.set(self._zone_label())
             try:
                 save_config(self.config)
@@ -1115,7 +1181,7 @@ class CameraApp:
             self.log(f"Đã vẽ vùng giường: {self._zone_label()}")
             return
         self._zone = new_zone
-        self.config["safe_zone"] = list(self._zone)
+        self._save_zone_to_camera()
         self.zone_text.set(self._zone_label())
         try:
             save_config(self.config)
@@ -1357,6 +1423,15 @@ class CameraApp:
                 "Hiệu chỉnh camera",
                 "Hãy bấm Dừng trước, rồi mở hiệu chỉnh lại.")
             return
+        # v10: wizard chi do duoc camera USB (no mo VideoCapture(0)).
+        # Camera IP thi hieu chinh bang cach keo chuot ve vung tren video.
+        if self._selected_camera().get("type") == "rtsp":
+            messagebox.showinfo(
+                "Hiệu chỉnh camera",
+                "Camera IP không dùng được wizard hiệu chỉnh.\n"
+                "Hãy kéo chuột trên video để vẽ vùng an toàn cho "
+                "camera này, hoặc chọn 1 camera USB để hiệu chỉnh.")
+            return
         if cv2 is None:
             messagebox.showerror(
                 "Lỗi", "Thiếu OpenCV — chạy: pip install -r requirements.txt")
@@ -1482,10 +1557,15 @@ class CameraApp:
                     wiz["model"] = model
                 except Exception as e:
                     log.warning("Wizard khong nap duoc YOLO: %s", e)
-            cap = cv2.VideoCapture(0)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            if not cap.isOpened():
+            # v10: mo dung camera dang chon (USB index bat ky), khong
+            # phai luc nao cung VideoCapture(0).
+            if cameras_mod is not None:
+                cap = cameras_mod.open_capture(self._selected_camera())
+            else:
+                cap = cv2.VideoCapture(0)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            if cap is None or not cap.isOpened():
                 wiz["queue"].put(("error", None))
                 return
             idx = 0
@@ -1630,6 +1710,8 @@ class CameraApp:
             return
         if wiz["step"] == 3 and wiz.get("calibration") is not None:
             # Luu: ap dung vao config + cap nhat vung dang hien.
+            # v10: ghi ca vao camera dang chon (neu la camera 1 thi
+            # _save_zone_to_camera dong bo luon khoa toan cuc).
             try:
                 self.config = calibration_mod.apply_calibration(
                     wiz["calibration"], self.config)
@@ -1638,6 +1720,8 @@ class CameraApp:
                 self._polygon_points = [tuple(p) for p in
                                         self.config.get("safe_zone_polygon", [])]
                 self._bed_zone = self.config.get("bed_zone", [])
+                self._save_zone_to_camera()
+                save_config(self.config)
                 self.zone_text.set(self._zone_label())
                 self.log("Đã lưu hiệu chỉnh camera: "
                          + calibration_mod.calibration_summary(
@@ -1690,6 +1774,332 @@ class CameraApp:
         except Exception:
             pass
 
+    # ---------- v10: nhieu camera (USB + RTSP) ----------
+    def _selected_camera(self):
+        """Dict camera dang chon (luon hop le)."""
+        try:
+            return self.cameras[self._cam_index]
+        except Exception:
+            self._cam_index = 0
+            return self.cameras[0]
+
+    def _load_camera_zone(self):
+        """Nap vung cua camera dang chon vao trang thai ve hien tai
+        (self._zone / _polygon_points / _bed_zone)."""
+        cam = self._selected_camera()
+        self._zone = tuple(cam.get(
+            "safe_zone", list(DEFAULT_CONFIG["safe_zone"])))
+        self._polygon_points = [tuple(p) for p in
+                                cam.get("safe_zone_polygon", [])]
+        self._bed_zone = list(cam.get("bed_zone", []))
+        try:
+            self.zone_text.set(self._zone_label())
+        except Exception:
+            pass
+
+    def _save_zone_to_camera(self):
+        """Ghi vung dang ve vao camera dang chon; neu la camera 1 thi
+        dong bo ca khoa toan cuc (main.py + wizard cu dung khoa nay).
+        Goi truoc moi save_config() khi doi vung."""
+        cam = self._selected_camera()
+        cam["safe_zone"] = list(self._zone)
+        cam["safe_zone_polygon"] = [list(p) for p in self._polygon_points]
+        cam["bed_zone"] = list(self._bed_zone)
+        if self._cam_index == 0:
+            self.config["safe_zone"] = list(self._zone)
+            self.config["safe_zone_polygon"] = [
+                list(p) for p in self._polygon_points]
+            self.config["bed_zone"] = list(self._bed_zone)
+        self.config["cameras"] = self.cameras
+
+    def _alert_prefix(self):
+        """Tien to '[Ten camera] ' cho canh bao. Camera 1 mac dinh
+        duy nhat thi '' (giu nguyen text cu)."""
+        if cameras_mod is None:
+            return ""
+        return cameras_mod.alert_prefix(
+            self._selected_camera(), multi=len(self.cameras) > 1)
+
+    def _new_cam_runtime(self):
+        """Tao trang thai rieng cho camera dang chon: DetectorState +
+        AlertManager + dong ho + text leo thang. Moi camera co dong
+        ho te nga / ra khoi vung / khong cu dong rieng, khong lan
+        nhau khi chuyen camera."""
+        cam = self._selected_camera()
+        detector = DetectorState(
+            fall_time=float(self.config["fall_time"]),
+            out_time=self._eff_out,
+            inactivity_time=self._eff_inactivity,
+            long_lying_time=float(self.config.get("long_lying_time", 90.0)),
+            bed_zone=list(cam.get("bed_zone", [])),
+            safe_polygon=[list(p) for p in
+                          cam.get("safe_zone_polygon", [])],
+            safe_zone=tuple(cam.get(
+                "safe_zone", list(DEFAULT_CONFIG["safe_zone"]))),
+            night_start=int(self.config.get("night_start", 22)),
+            night_end=int(self.config.get("night_end", 5)),
+            night_out_time=float(self.config.get("night_out_time", 2.0)),
+            missing_zone_time=float(
+                self.config.get("missing_zone_time", 10.0)))
+        manager = AlertManager(
+            repeat=ALERT_REPEAT, interval=ALERT_INTERVAL,
+            cooldown=ALERT_COOLDOWN,
+            sender=self._telegram_sender,
+            ack_check=(telegram_alert.is_acknowledged
+                       if telegram_alert else None),
+            saver=self._save_photo, beeper=self._beep_if_enabled,
+            escalation_sender=self._escalation_sender,
+            escalation_minutes=float(
+                self.config.get("escalation_minutes", 5.0)))
+        return {"detector": detector, "manager": manager,
+                "last_alert_text": {}, "last_alert_photo": {},
+                "timers": None}
+
+    def select_camera(self, index):
+        """Chuyen sang camera khac. Dang giam sat thi dung roi mo lai
+        (mo dung nguon + dung trang thai rieng cua camera do). Chip
+        dem nguoc hien theo camera moi, khong hien dong ho cua camera
+        cu (fix (b) v10)."""
+        if index == self._cam_index:
+            return
+        if index < 0 or index >= len(self.cameras):
+            return
+        if not self.cameras[index].get("enabled", True):
+            messagebox.showinfo(
+                "Camera",
+                f"Camera '{self.cameras[index].get('name', '')}' đang tắt. "
+                "Bấm đúp vào nút camera để bật lại.")
+            return
+        was_running = self.running
+        if was_running:
+            self.stop()
+        self._cam_index = index
+        self._load_camera_zone()
+        runtime = self._cam_states.get(index)
+        self._last_timers = runtime["timers"] if runtime else None
+        self._update_chips()
+        self._rebuild_camera_bar()
+        self.log(f"Đã chuyển sang camera: "
+                 f"{self._selected_camera().get('name', '')}")
+        if was_running:
+            self.start()
+
+    def _rebuild_camera_bar(self):
+        """Ve lai thanh chuyen camera: 1 nut / camera + nut Them.
+        Nut camera dang chon mau xanh (kind confirm), nut khac xam."""
+        bar = getattr(self, "_cam_bar", None)
+        if bar is None:
+            return
+        for child in bar.winfo_children():
+            try:
+                child.destroy()
+            except Exception:
+                pass
+        self._cam_buttons = {}
+        for i, cam in enumerate(self.cameras):
+            name = str(cam.get("name", f"Camera {i + 1}"))
+            label = name if cam.get("enabled", True) else f"{name} (tắt)"
+            btn = ui_kit.make_button(
+                bar, text=label, height=32,
+                kind="confirm" if i == self._cam_index else "secondary",
+                command=lambda idx=i: self.select_camera(idx))
+            btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+            # Bam doi mo hop thoai sua / xoa camera do.
+            btn.bind("<Double-Button-1>",
+                     lambda e, idx=i: self._open_camera_dialog(idx))
+            self._cam_buttons[i] = btn
+        add_btn = ui_kit.make_button(
+            bar, text="＋ Thêm camera", kind="secondary", height=32,
+            command=lambda: self._open_camera_dialog(None))
+        add_btn.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+    def _open_camera_dialog(self, index):
+        """Hop thoai them / sua camera. index=None = them moi;
+        index = sua camera co san (co nut Xoa). Chi mo khi app dang
+        dung (khong giam sat)."""
+        if self.running:
+            messagebox.showinfo(
+                "Camera",
+                "Hãy bấm Dừng trước, rồi thêm/sửa camera.")
+            return
+        if index is None and len(self.cameras) >= (
+                cameras_mod.MAX_CAMERAS if cameras_mod is not None else 4):
+            messagebox.showinfo(
+                "Camera",
+                f"Tối đa {cameras_mod.MAX_CAMERAS if cameras_mod else 4} "
+                "camera — hãy xóa 1 camera rồi thêm mới.")
+            return
+        editing = self.cameras[index] if index is not None else None
+        win = ui_kit.make_toplevel(self.root)
+        win.title("Sửa camera" if editing else "Thêm camera")
+        win.geometry("480x430")
+        dlg = {"win": win, "index": index, "type": tk.StringVar(
+            value=(editing or {}).get("type", "usb"))}
+        ui_kit.make_label(win, text="Sửa camera" if editing
+                          else "Thêm camera", kind="title").pack(
+            anchor="w", padx=16, pady=(12, 0))
+        ui_kit.make_label(
+            win,
+            text="USB: webcam / camera USB cắm vào máy. RTSP: camera IP "
+                 "trong mạng nhà (cần URL rtsp://...). Chỉ giám sát "
+                 "trực tiếp camera đang chọn, camera khác ở chế độ chờ.",
+            kind="muted").pack(anchor="w", padx=16, pady=2)
+        ui_kit.make_label(win, text="Tên camera:", kind="body").pack(
+            anchor="w", padx=16, pady=(8, 0))
+        dlg["name"] = ui_kit.make_entry(win)
+        dlg["name"].pack(fill="x", padx=16, pady=2)
+        dlg["name"].insert(0, (editing or {}).get(
+            "name", f"Camera {len(self.cameras) + 1}"))
+        ui_kit.make_label(win, text="Loại camera:", kind="body").pack(
+            anchor="w", padx=16, pady=(8, 0))
+        dlg["segmented"] = ui_kit.make_segmented(
+            win, [("USB / Webcam", "usb"), ("Camera IP (RTSP)", "rtsp")],
+            command=lambda v: dlg["type"].set(v))
+        dlg["segmented"].pack(fill="x", padx=16, pady=2)
+        dlg["segmented"].set(dlg["type"].get())
+        dlg["source_label"] = ui_kit.make_label(
+            win, text="Chỉ số USB (0, 1, 2...):", kind="body")
+        dlg["source_label"].pack(anchor="w", padx=16, pady=(8, 0))
+        dlg["source"] = ui_kit.make_entry(win)
+        dlg["source"].pack(fill="x", padx=16, pady=2)
+        src = (editing or {}).get("source", 0)
+        dlg["source"].insert(0, str(src))
+        dlg["result"] = tk.StringVar(value="")
+        ui_kit.make_label(win, textvariable=dlg["result"],
+                          kind="muted").pack(anchor="w", padx=16, pady=2)
+
+        def _refresh_source_label(*_a):
+            if dlg["type"].get() == "rtsp":
+                dlg["source_label"].configure(
+                    text="URL RTSP (vd: rtsp://admin:matkhau@192.168.1.64:554/stream1):")
+            else:
+                dlg["source_label"].configure(text="Chỉ số USB (0, 1, 2...):")
+
+        dlg["type"].trace_add("write", _refresh_source_label)
+        _refresh_source_label()
+
+        def _test():
+            cam = self._dialog_camera(dlg)
+            if cam is None:
+                dlg["result"].set(
+                    "Chưa hợp lệ: kiểm tra loại camera và nguồn "
+                    "(USB: số 0, 1, 2...; RTSP: bắt đầu bằng rtsp://).")
+                return
+            if cameras_mod is None:
+                dlg["result"].set("Thiếu module cameras.py.")
+                return
+            dlg["result"].set("Đang kiểm tra kết nối...")
+            win.update_idletasks()
+
+            def _run():
+                ok, msg = cameras_mod.test_connection(cam)
+                win.after(0, lambda: dlg["result"].set(
+                    ("✅ " if ok else "✖ ") + msg))
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        def _save():
+            cam = self._dialog_camera(dlg)
+            if cam is None:
+                messagebox.showerror(
+                    "Lỗi",
+                    "Camera chưa hợp lệ: kiểm tra loại camera và nguồn "
+                    "(USB: số 0, 1, 2...; RTSP: bắt đầu bằng rtsp://).")
+                return
+            if index is None:
+                self.cameras.append(cam)
+                self._cam_index = len(self.cameras) - 1
+            else:
+                # Giu lai vung an toan cu cua camera nay.
+                old = self.cameras[index]
+                cam["safe_zone"] = old.get("safe_zone")
+                cam["safe_zone_polygon"] = old.get("safe_zone_polygon")
+                cam["bed_zone"] = old.get("bed_zone")
+                self.cameras[index] = cam
+            self.config["cameras"] = self.cameras
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log.warning("Khong luu duoc danh sach camera: %s", e)
+            self._load_camera_zone()
+            self._last_timers = None
+            self._update_chips()
+            self._rebuild_camera_bar()
+            self.root.after_idle(self._fit_video_height)
+            self.log(f"Đã lưu camera: {cam.get('name', '')} "
+                     f"({cam.get('type')})")
+            win.destroy()
+
+        def _delete():
+            if len(self.cameras) <= 1:
+                messagebox.showinfo(
+                    "Camera", "Phải giữ ít nhất 1 camera.")
+                return
+            if not messagebox.askyesno(
+                    "Xóa camera",
+                    f"Xóa camera '{editing.get('name', '')}' khỏi danh sách?"):
+                return
+            del self.cameras[index]
+            self._cam_states.pop(index, None)
+            # Dich lai chi so trang thai con lai (chi so > index giam 1).
+            self._cam_states = {
+                (k - 1 if k > index else k): v
+                for k, v in self._cam_states.items()}
+            self._cam_index = 0
+            self.config["cameras"] = self.cameras
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log.warning("Khong luu duoc danh sach camera: %s", e)
+            self._load_camera_zone()
+            self._last_timers = None
+            self._update_chips()
+            self._rebuild_camera_bar()
+            self.root.after_idle(self._fit_video_height)
+            self.log(f"Đã xóa camera: {editing.get('name', '')}")
+            win.destroy()
+
+        row = tk.Frame(win)
+        row.pack(fill="x", padx=16, pady=10)
+        ui_kit.make_button(row, text="🔍  Kiểm tra kết nối",
+                           kind="secondary", command=_test).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        ui_kit.make_button(row, text="💾  Lưu camera", kind="confirm",
+                           command=_save).pack(
+            side="left", fill="x", expand=True, padx=4)
+        if editing is not None:
+            ui_kit.make_button(row, text="🗑  Xóa", kind="destructive",
+                               command=_delete).pack(
+                side="left", fill="x", expand=True, padx=(4, 0))
+
+    def _dialog_camera(self, dlg):
+        """Doc hop thoai them/sua camera -> dict chuan hoa hoac None.
+        Sua camera thi giu lai vung an toan cu cua chinh camera do."""
+        if cameras_mod is None:
+            return None
+        source = dlg["source"].get().strip()
+        if dlg["type"].get() == "usb":
+            # "0" -> 0 (int), giu nguyen chuoi neu khong phai so.
+            try:
+                source = int(source)
+            except Exception:
+                pass
+        editing = (self.cameras[dlg["index"]]
+                   if dlg["index"] is not None else None)
+        return cameras_mod.parse_camera({
+            "name": dlg["name"].get().strip(),
+            "type": dlg["type"].get(),
+            "source": source,
+            "enabled": True,
+            "safe_zone": (editing.get("safe_zone")
+                          if editing is not None else None),
+            "safe_zone_polygon": (editing.get("safe_zone_polygon")
+                                  if editing is not None else None),
+            "bed_zone": (editing.get("bed_zone")
+                         if editing is not None else None),
+        }, dlg["index"] if dlg["index"] is not None
+            else len(self.cameras))
+
     # ---------- Bat / dung ----------
     def _set_start_buttons(self, state):
         """v7.1: 2 nut mo camera (nut lon duoi video + nut o the Dieu
@@ -1728,28 +2138,18 @@ class CameraApp:
         self._eff_out = 5.0 if test_mode else float(self.config["out_time"])
         if test_mode:
             log.info("Che do test: khong cu dong 30s, ra khoi vung 5s")
-        self.detector = DetectorState(
-            fall_time=float(self.config["fall_time"]),
-            out_time=self._eff_out,
-            inactivity_time=self._eff_inactivity,
-            # v4
-            long_lying_time=float(self.config.get("long_lying_time", 90.0)),
-            bed_zone=self.config.get("bed_zone", []),
-            safe_polygon=self.config.get("safe_zone_polygon", []),
-            safe_zone=tuple(self.config["safe_zone"]),
-            night_start=int(self.config.get("night_start", 22)),
-            night_end=int(self.config.get("night_end", 5)),
-            night_out_time=float(self.config.get("night_out_time", 2.0)),
-            # v4.1: bien mat khoi khung hinh bao lau thi tinh la roi vung
-            missing_zone_time=float(self.config.get("missing_zone_time", 10.0)))
-        self.manager = AlertManager(
-            repeat=ALERT_REPEAT, interval=ALERT_INTERVAL, cooldown=ALERT_COOLDOWN,
-            sender=self._telegram_sender,
-            ack_check=(telegram_alert.is_acknowledged if telegram_alert else None),
-            saver=self._save_photo, beeper=self._beep_if_enabled,
-            # v4: leo thang cho nguoi thu 2
-            escalation_sender=self._escalation_sender,
-            escalation_minutes=float(self.config.get("escalation_minutes", 5.0)))
+        # v10: dung trang thai rieng cua camera dang chon (detector +
+        # manager + dong ho). Camera nao cung co dong ho rieng; chuyen
+        # camera thi dung lai trang thai cua camera do, khong tao moi.
+        runtime = self._cam_states.get(self._cam_index)
+        if runtime is None:
+            runtime = self._new_cam_runtime()
+            self._cam_states[self._cam_index] = runtime
+        self.detector = runtime["detector"]
+        self.manager = runtime["manager"]
+        self._last_alert_text = runtime["last_alert_text"]
+        self._last_alert_photo = runtime["last_alert_photo"]
+        self._last_timers = runtime["timers"]
         if telegram_alert is not None:
             try:
                 telegram_alert.start_ack_listener()
@@ -1774,18 +2174,27 @@ class CameraApp:
         self.running = False
         self._hide_health_banner()
         self.health_text.set("Sức khỏe hệ thống: ○ Đã dừng")
+        # v10: cat trang thai cua camera dang giam sat (dong ho dem
+        # nguoc) de chuyen camera khac roi quay lai van tiep tuc.
+        runtime = self._cam_states.get(self._cam_index)
+        if runtime is not None:
+            runtime["timers"] = self._last_timers
+            runtime["last_alert_text"] = self._last_alert_text
+            runtime["last_alert_photo"] = self._last_alert_photo
         if self._audio_monitor is not None:
             try:
                 self._audio_monitor.stop()
             except Exception:
                 pass
             self._audio_monitor = None
-        if self.cap is not None:
+        # v10: dong qua CameraSource (USB hoac RTSP).
+        if self._source is not None:
             try:
-                self.cap.release()
+                self._source.release()
             except Exception:
                 pass
-            self.cap = None
+            self._source = None
+        self.cap = None
         self.btn_stop.configure(state="disabled")
         self._set_start_buttons("normal")
         self._set_status("Da dung")
@@ -1875,9 +2284,12 @@ class CameraApp:
 
     def _trigger_alert(self, kind, text, frame):
         """Gui 1 dot canh bao qua AlertManager; neu gui duoc thi ghi them
-        clip video + lich su + gui video qua Telegram (1 lan)."""
+        clip video + lich su + gui video qua Telegram (1 lan).
+        v10: text duoc gan '[Ten camera] ' truoc (camera 1 mac dinh
+        duy nhat thi giu nguyen text cu)."""
         if self.manager is None:
             return False
+        text = self._alert_prefix() + text
         ok = self.manager.trigger(kind, text, frame)
         if not ok:
             return False
@@ -2175,7 +2587,7 @@ class CameraApp:
         frame_index = 0
         fail_count = 0
         last_time = time.time()
-        zone = tuple(self.config["safe_zone"])
+        zone = self._zone  # v10: vung cua camera dang chon
 
         while self.running:
             ret, frame = self.cap.read() if self.cap is not None else (False, None)
@@ -2197,8 +2609,10 @@ class CameraApp:
                         # moi mat vai giay (chua du 60 giay de watchdog
                         # tu bao) - vi mo lai that bai la bang chung
                         # chac chan camera da chet, khong phai nhieu.
+                        # v10: gan ten camera de biet phong nao mat.
                         self._send_system_alert(
-                            "⚠️ CẢNH BÁO HỆ THỐNG: Mất camera, không mở "
+                            self._alert_prefix()
+                            + "⚠️ CẢNH BÁO HỆ THỐNG: Mất camera, không mở "
                             "lại được! App đã dừng giám sát — kiểm tra "
                             "webcam / camera USB rồi bấm Bắt đầu lại.")
                         self._put_queue(("error", "Khong mo lai duoc camera. "
@@ -2263,12 +2677,13 @@ class CameraApp:
 
             st = None
             if self.detector is not None:
-                zone = tuple(self.config["safe_zone"])
-                # v4: dong bo vung (chu nhat / polygon / giuong) moi frame,
-                # vi nguoi dung co the ve lai vung khi app dang chay.
+                # v10: vung cua camera dang chon (self._zone /
+                # _polygon_points / _bed_zone duoc nap khi chon camera
+                # va cap nhat khi ve lai vung), khong phai khoa toan cuc.
+                zone = self._zone
                 self.detector.safe_zone = zone
-                self.detector.safe_polygon = self.config.get("safe_zone_polygon", [])
-                self.detector.bed_zone = self.config.get("bed_zone", [])
+                self.detector.safe_polygon = [list(p) for p in self._polygon_points]
+                self.detector.bed_zone = list(self._bed_zone)
                 st = self.detector.update(box, 640, 480, now, pose_lying=pose_lying)
                 # v4.1: luu dong ho de hien dem nguoc truc tiep tren UI.
                 self._last_timers = {
@@ -2335,11 +2750,36 @@ class CameraApp:
             self.cap = None
 
     def _open_camera(self):
+        """v10: mo camera dang chon qua CameraSource (USB index hoac
+        URL RTSP). Mo loi thi tra False + dua loi vao queue, khong
+        raise — camera IP chet khong duoc lam crash app."""
         try:
-            if self.cap is not None:
-                self.cap.release()
+            if self._source is not None:
+                self._source.release()
         except Exception:
             pass
+        self._source = None
+        self.cap = None
+        cam = self._selected_camera()
+        if cameras_mod is not None:
+            self._source = cameras_mod.CameraSource(cam)
+            if not self._source.open():
+                if cam.get("type") == "rtsp":
+                    self._put_queue(("error",
+                                     f"Khong mo duoc camera IP '{cam.get('name', '')}'! "
+                                     "Kiem tra URL RTSP, tai khoan/mat khau va mang LAN."))
+                else:
+                    self._put_queue(("error",
+                                     f"Khong mo duoc camera '{cam.get('name', '')}'! "
+                                     "Kiem tra webcam / camera USB."))
+                return False
+            self.cap = self._source.cap
+            return True
+        # Fallback khi thieu cameras.py: mo webcam 0 nhu cu.
+        if cv2 is None:
+            self._put_queue(("error", "Thieu OpenCV — chay: "
+                                      "pip install -r requirements.txt"))
+            return False
         self.cap = cv2.VideoCapture(0)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -2388,7 +2828,8 @@ class CameraApp:
 
     def _annotate(self, frame, box, zone, status_list):
         # v4: vung an toan polygon (neu co) thi ve polygon, khong thi chu nhat.
-        poly = self.config.get("safe_zone_polygon", [])
+        # v10: polygon/vung giuong cua camera dang chon.
+        poly = self._polygon_points
         if poly and len(poly) >= 3:
             import numpy as np
             pts = np.array([[(int(p[0] * 640), int(p[1] * 480))] for p in poly],
@@ -2406,7 +2847,8 @@ class CameraApp:
             cv2.putText(frame, "VUNG AN TOAN", (zx1 + 10, zy1 + 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         # v4: vung giuong (xanh duong) - nam trong nay khong bao te nga.
-        bed = self.config.get("bed_zone", [])
+        # v10: vung giuong cua camera dang chon.
+        bed = self._bed_zone
         try:
             if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
                 bx1, by1, bx2, by2 = (int(bed[0] * 640), int(bed[1] * 480),
@@ -2519,7 +2961,8 @@ class CameraApp:
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor="nw", image=imgtk)
             # Ve lai vung an toan theo ti le canvas (khop voi anh da co gian).
-            poly = self.config.get("safe_zone_polygon", [])
+            # v10: polygon/vung giuong cua camera dang chon.
+            poly = self._polygon_points
             if poly and len(poly) >= 3:
                 pts = [(p[0] * self.canvas_w, p[1] * self.canvas_h) for p in poly]
                 self.canvas.create_polygon(pts, outline="#22C55E", width=2, fill="")
@@ -2534,7 +2977,7 @@ class CameraApp:
                 self.canvas.create_oval(px * self.canvas_w - 4, py * self.canvas_h - 4,
                                         px * self.canvas_w + 4, py * self.canvas_h + 4,
                                         fill="#FACC15", outline="")
-            bed = self.config.get("bed_zone", [])
+            bed = self._bed_zone
             if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
                 self.canvas.create_rectangle(
                     bed[0] * self.canvas_w, bed[1] * self.canvas_h,

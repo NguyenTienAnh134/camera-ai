@@ -12,6 +12,9 @@
 # 2 nguoi sau 5 phut khong xac nhan, vung polygon + ban dem (bao nhanh
 # 2 giay, tang sang frame), van toc roi + vung giuong, am thanh YAMNet
 # tuy chon (tat mac dinh, xem audio_alert.py).
+# v10: nhieu camera — main.py chi giam sat CAMERA DAU TIEN dang bat
+# trong danh sach "cameras" (xem cameras.py); muon doi camera thi
+# dung app.py. Vung an toan lay theo camera do.
 #
 # Cai dat Telegram: copy telegram_config.example.py thanh telegram_config.py
 # va dien TOKEN / CHAT_ID, hoac dien vao config.json (xem config.example.json).
@@ -34,6 +37,13 @@ try:
     import system_health as system_health_mod
 except Exception:
     system_health_mod = None
+
+# v10: nhieu camera (xem cameras.py). main.py chi giam sat camera dau
+# tien dang bat; app.py moi co chuyen camera.
+try:
+    import cameras as cameras_mod
+except Exception:
+    cameras_mod = None
 
 
 def _beep():
@@ -71,8 +81,32 @@ def _load_config():
     return cfg
 
 
-def _open_camera():
-    cap = cv2.VideoCapture(0)
+def _first_enabled_camera(cfg):
+    """v10: camera dau tien dang bat trong danh sach 'cameras'
+    (chuyen tu cau hinh cu neu chua co danh sach)."""
+    if cameras_mod is not None:
+        cams = cameras_mod.normalize_cameras(cfg.get("cameras"), cfg)
+        for cam in cams:
+            if cam.get("enabled", True):
+                return cam
+        return cams[0]
+    return {"name": "Camera 1", "type": "usb", "source": 0,
+            "enabled": True,
+            "safe_zone": list(cfg.get("safe_zone", [0.15, 0.20, 0.85, 0.95])),
+            "safe_zone_polygon": list(cfg.get("safe_zone_polygon", [])),
+            "bed_zone": list(cfg.get("bed_zone", []))}
+
+
+def _open_camera(cam):
+    """v10: mo theo loai camera (USB index hoac URL RTSP)."""
+    if (cam or {}).get("type") == "rtsp":
+        cap = cv2.VideoCapture(str(cam.get("source", "")))
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+        return cap if cap.isOpened() else None
+    cap = cv2.VideoCapture(int(cam.get("source", 0)))
     cap.set(3, 640)
     cap.set(4, 480)
     return cap if cap.isOpened() else None
@@ -81,14 +115,19 @@ def _open_camera():
 def main():
     cfg = _load_config()
     os.makedirs("alerts", exist_ok=True)
-    zone = tuple(cfg.get("safe_zone", [0.15, 0.20, 0.85, 0.95]))
+    # v10: vung an toan theo camera dang giam sat (camera dau tien).
+    cam = _first_enabled_camera(cfg)
+    print(f"Camera: {cam.get('name', '')} "
+          f"({cam.get('type')}, {cam.get('source')})")
+    zone = tuple(cam.get("safe_zone", [0.15, 0.20, 0.85, 0.95]))
     frame_skip = max(1, int(cfg.get("frame_skip", 3)))
 
     from ultralytics import YOLO
     model = YOLO("yolov8n.pt")  # lan dau chay se tu tai ve (~6 MB)
-    cap = _open_camera()
+    cap = _open_camera(cam)
     if cap is None:
-        print("Khong mo duoc camera (VideoCapture 0). Kiem tra webcam.")
+        print(f"Khong mo duoc camera {cam.get('name', '')} "
+              f"({cam.get('type')}, {cam.get('source')}). Kiem tra webcam / URL RTSP.")
         return
 
     has_telegram = False
@@ -134,9 +173,9 @@ def main():
             30.0 if cfg.get("test_mode") else float(cfg["inactivity_time"])),
         # v4
         long_lying_time=float(cfg.get("long_lying_time", 90.0)),
-        bed_zone=cfg.get("bed_zone", []),
-        safe_polygon=cfg.get("safe_zone_polygon", []),
-        safe_zone=tuple(cfg.get("safe_zone", [0.15, 0.20, 0.85, 0.95])),
+        bed_zone=list(cam.get("bed_zone", [])),
+        safe_polygon=list(cam.get("safe_zone_polygon", [])),
+        safe_zone=tuple(cam.get("safe_zone", [0.15, 0.20, 0.85, 0.95])),
         night_start=int(cfg.get("night_start", 22)),
         night_end=int(cfg.get("night_end", 5)),
         night_out_time=float(cfg.get("night_out_time", 2.0)),
@@ -210,7 +249,7 @@ def main():
                 print("Mat ket noi camera, dang thu mo lai...")
                 cap.release()
                 time.sleep(2)
-                cap = _open_camera()
+                cap = _open_camera(cam)
                 if cap is None:
                     # v7: truoc v7 chi in ra console roi dung (im lang
                     # voi gia dinh). Gio gui canh bao he thong truoc.
@@ -367,8 +406,8 @@ def main():
                                             last_alert_photo.get(_kind)):
                     print(f"Da leo thang canh bao {_kind} cho nguoi thu 2")
 
-        # v4: ve vung polygon / giuong thay vi chi chu nhat.
-        poly = cfg.get("safe_zone_polygon", [])
+        # v4: ve vung polygon / giuong thay vi chi chu nhat (theo camera).
+        poly = list(cam.get("safe_zone_polygon", []))
         if poly and len(poly) >= 3:
             import numpy as np
             pts = np.array([[(int(p[0] * w_frame), int(p[1] * h_frame))]
@@ -376,7 +415,7 @@ def main():
             cv2.polylines(frame, [pts], True, (0, 255, 0), 2)
         else:
             cv2.rectangle(frame, (zx1, zy1), (zx2, zy2), (0, 255, 0), 2)
-        bed = cfg.get("bed_zone", [])
+        bed = list(cam.get("bed_zone", []))
         if bed and len(bed) == 4 and all(isinstance(v, (int, float)) for v in bed):
             cv2.rectangle(frame, (int(bed[0] * w_frame), int(bed[1] * h_frame)),
                           (int(bed[2] * w_frame), int(bed[3] * h_frame)),
