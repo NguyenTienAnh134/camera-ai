@@ -380,10 +380,13 @@ class TestAppIntegrationMarkers(unittest.TestCase):
 
 class TestInstallerV19(unittest.TestCase):
     def test_version_19_everywhere(self):
-        # Vong nay cung so phien ban co dinh (theo thong le cac
-        # vong truoc); vong sau se doi sang kiem tra dong nhu
-        # v12/v15/v18 da lam. 3 cho phai khop nhau.
-        self.assertEqual(version.VERSION, "19.0.0")
+        # 3 cho phai khop nhau (version.py / VERSION.txt / .iss).
+        # So cu the lay tu version.VERSION (khong cung so co dinh
+        # o day de vong sau doi so khong vo test — giong cach
+        # sua o v12/v15/v18).
+        parts = version.VERSION.split(".")
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(all(p.isdigit() for p in parts))
         with open(os.path.join(ROOT, "VERSION.txt"),
                   encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), version.VERSION)
