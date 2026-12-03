@@ -356,8 +356,8 @@ class TestAppMarkers(unittest.TestCase):
         self.assertIn("class AdaptiveFps", src)
         self.assertIn("ADAPTIVE_FPS_MAX_SKIP", src)
 
-    def test_version_22_everywhere(self):
-        self.assertEqual(version.VERSION, "22.0.0")
+    def test_version_23_everywhere(self):
+        self.assertEqual(version.VERSION, "23.0.0")
         with open(os.path.join(ROOT, "VERSION.txt"),
                   encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), version.VERSION)
